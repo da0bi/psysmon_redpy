@@ -1,0 +1,1427 @@
+# LICENSE
+#
+# This file is part of psysmon_redpy.
+#
+'''
+Comprehensive 15-test automated verification suite for psysmon_redpy.
+
+Run via:
+    PYTHONPATH=/home/db/Software/psysmon:/home/db/Software/REDPy \
+        /home/db/Software/psysmon/bin/python -m unittest -v \
+        psysmon_redpy.tests.test_integration
+'''
+
+import copy
+import inspect
+import json
+import logging
+import os
+import pickle
+import sys
+import tempfile
+import types
+import unittest
+from types import SimpleNamespace
+
+import numpy as np
+from obspy import Stream, Trace, UTCDateTime
+
+
+# ---------------------------------------------------------------------------
+# Synthetic Waveform & Mock pSysmon Helpers
+# ---------------------------------------------------------------------------
+
+def _make_local_wavelet(sr=100.0, duration=2.4, freqs=(2.1, 3.7, 5.4, 7.1, 8.3),
+                        phases=(0.0, 0.7, 1.5, 2.3, 0.4), tau=0.45, amp=500.0):
+    ''' Build a broadband synthetic local-earthquake wavelet (low kurtosis,
+    low spectral kurtosis, moderate FI ~ 0.0-0.2, high STA/LTA SNR).
+    '''
+    n = int(round(duration * sr))
+    t = np.arange(n, dtype=np.float64) / sr
+    env = (t / tau) * np.exp(1.0 - t / tau)
+    sig = np.zeros(n, dtype=np.float64)
+    for f, ph in zip(freqs, phases):
+        sig += np.sin(2.0 * np.pi * f * t + ph)
+    sig *= env
+    peak = np.max(np.abs(sig))
+    if peak > 0:
+        sig = sig / peak * amp
+    return sig
+
+
+def _make_teleseism_wavelet(sr=100.0, duration=4.0, amp=400.0):
+    ''' Build a purely low-frequency (1.3-1.8 Hz) wavelet with FI << -1.5. '''
+    n = int(round(duration * sr))
+    t = np.arange(n, dtype=np.float64) / sr
+    env = np.sin(np.pi * t / duration) ** 2
+    sig = (
+        np.sin(2.0 * np.pi * 1.35 * t)
+        + 0.7 * np.sin(2.0 * np.pi * 1.75 * t + 0.5)
+    ) * env
+    sig = sig / np.max(np.abs(sig)) * amp
+    return sig
+
+
+def _build_synthetic_stream(
+    t0,
+    duration=600.0,
+    sr=100.0,
+    stations=('STA1', 'STA2', 'STA3'),
+    network='XX',
+    location='00',
+    channel='EHZ',
+    family1_offsets=(),
+    family2_offsets=(),
+    spike_offsets=(),
+    tele_offsets=(),
+    noise_std=1.5,
+    seed=42,
+):
+    ''' Create a deterministic multi-station ObsPy Stream with repeating
+    earthquake families, optional spikes (junk), and optional teleseisms.
+    '''
+    rng = np.random.default_rng(seed)
+    npts = int(round(duration * sr))
+    w1 = _make_local_wavelet(
+        sr=sr,
+        duration=2.4,
+        freqs=(2.1, 3.7, 5.4, 7.1, 8.3),
+        phases=(0.0, 0.7, 1.5, 2.3, 0.4),
+        tau=0.45,
+        amp=500.0,
+    )
+    w2 = _make_local_wavelet(
+        sr=sr,
+        duration=2.4,
+        freqs=(1.7, 2.9, 6.2, 7.8, 9.1),
+        phases=(1.9, 0.2, 2.8, 0.9, 2.1),
+        tau=0.30,
+        amp=-520.0,
+    )
+    wt = _make_teleseism_wavelet(sr=sr, duration=4.0, amp=420.0)
+
+    st = Stream()
+    for s_idx, sta in enumerate(stations):
+        data = rng.normal(0.0, noise_std, size=npts).astype(np.float64)
+        # Small station moveout (0.0, 0.05, 0.10 s)
+        moveout = int(round(0.05 * s_idx * sr))
+
+        for off in family1_offsets:
+            idx = int(round(off * sr)) + moveout
+            if 0 <= idx and idx + len(w1) < npts:
+                scale = 1.0 + 0.05 * s_idx
+                data[idx:idx + len(w1)] += w1 * scale
+
+        for off in family2_offsets:
+            idx = int(round(off * sr)) + moveout
+            if 0 <= idx and idx + len(w2) < npts:
+                scale = 1.0 - 0.05 * s_idx
+                data[idx:idx + len(w2)] += w2 * scale
+
+        for off in spike_offsets:
+            idx = int(round(off * sr)) + moveout
+            if 0 <= idx and idx + 2 < npts:
+                data[idx] += 8000.0
+                data[idx + 1] -= 6000.0
+
+        for off in tele_offsets:
+            idx = int(round(off * sr)) + moveout
+            if 0 <= idx and idx + len(wt) < npts:
+                data[idx:idx + len(wt)] += wt
+
+        tr = Trace(
+            data=data,
+            header={
+                'network': network,
+                'station': sta,
+                'location': location,
+                'channel': channel,
+                'starttime': UTCDateTime(t0),
+                'sampling_rate': sr,
+            },
+        )
+        st.append(tr)
+    return st
+
+
+def _make_mock_project(stations_coords, data_dir=None):
+    ''' Create a lightweight mock pSysmon project exposing geometry_inventory. '''
+    stations = []
+    for name, loc, lat, lon in stations_coords:
+        stations.append(SimpleNamespace(
+            name=name,
+            location=loc,
+            x=lon,
+            y=lat,
+            z=1000.0,
+        ))
+    net = SimpleNamespace(name='XX', stations=stations)
+    inv = SimpleNamespace(networks=[net])
+    return SimpleNamespace(
+        geometry_inventory=inv,
+        dataDir=data_dir,
+        activeUser=SimpleNamespace(agency_uri='test.agency', author_uri='tester'),
+    )
+
+
+def _make_mock_channels(stations, network='XX', location='00', channel='EHZ'):
+    return [
+        SimpleNamespace(
+            scnl=(sta, channel, network, location),
+            station=sta,
+            channel=channel,
+            network=network,
+            location=location,
+        )
+        for sta in stations
+    ]
+
+
+class _ListLogHandler(logging.Handler):
+    ''' Captures log records for assertion in unit tests. '''
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+    @property
+    def messages(self):
+        return [self.format(r) for r in self.records]
+
+
+def _configure_fast_detector_node(node, groupname='testgrp', **overrides):
+    ''' Apply compact, deterministic parameters for fast test execution. '''
+    defaults = {
+        'title': 'Test REDPy Catalog',
+        'groupname': groupname,
+        'run_mode': 'initialize_new',
+        'samprate': 100.0,
+        'fmin': 1.0,
+        'fmax': 10.0,
+        'filomin': 1.0,
+        'filomax': 2.5,
+        'fiupmin': 5.0,
+        'fiupmax': 10.0,
+        'trigalg': 'classicstalta',
+        'nstac': 2,
+        'swin': 0.5,
+        'lwin': 5.0,
+        'trigon': 2.5,
+        'trigoff': 1.5,
+        'kurtwin': 4.0,
+        'kurtmax': 80.0,
+        'kurtfmax': 150.0,
+        'oratiomax': 0.25,
+        'telefi': -1.5,
+        'teleok': 2,
+        'winlen': 256,
+        'cmin': 0.70,
+        'ncor': 2,
+        'corr_permit': 0.05,
+        'nsec': 600,
+        'minorph': 0.05,
+        'maxorph': 7.0,
+        'minplot': 2,
+        'fft_workers': 2,
+        'verbose': False,
+        'generate_outputs': True,
+        'output_catalogs': True,
+        'output_timelines': True,
+        'output_images': True,
+        'output_html': True,
+        'export_result_bag': True,
+        'export_psysmon_event_catalog': False,
+    }
+    defaults.update(overrides)
+    for k, v in defaults.items():
+        node.pref_manager.set_value(k, v)
+
+
+# ---------------------------------------------------------------------------
+# 15-Test Automated Verification Suite
+# ---------------------------------------------------------------------------
+
+class TestPsysmonRedpyIntegration(unittest.TestCase):
+    ''' End-to-end verification of psysmon_redpy against pSysmon & REDPy v1.2.0. '''
+
+    # ------------------------------------------------------------------
+    # Test 01: Package Discovery, Lazy Import & cecSubProcess sys.path
+    # ------------------------------------------------------------------
+    def test_01_package_discovery_lazy_import_and_syspath_isolation(self):
+        ''' Runs FIRST (before any test imports redpy) to prove zero top-level
+        `redpy` imports, Matplotlib backend safety, and collision-free
+        coexistence with psysmon_seismic under cecSubProcess sys.path layout.
+        '''
+        import matplotlib
+        backend_before = matplotlib.get_backend()
+
+        # Simulate cecSubProcess.py:70-74 appending external package folders directly to sys.path
+        ext_root = '/home/db/Software/psysmon'
+        seismic_dir = os.path.join(ext_root, 'psysmon_seismic')
+        redpy_pkg_dir = os.path.join(ext_root, 'psysmon_redpy')
+        added_paths = []
+        for p in (seismic_dir, redpy_pkg_dir):
+            if os.path.isdir(p) and p not in sys.path:
+                sys.path.append(p)
+                added_paths.append(p)
+
+        try:
+            import psysmon.core.packageSystem as pkg_sys
+
+            pkg_mgr = pkg_sys.PackageManager(parent=None, packageDirectories=[ext_root])
+            pkg_mgr.scan4Package()
+
+            # Both psysmon_redpy and psysmon_seismic must be discovered side-by-side
+            self.assertIn('REDPy Repeating Earthquakes', pkg_mgr.packages)
+            if os.path.isdir(seismic_dir):
+                self.assertIn('SeisMIC Interferometry', pkg_mgr.packages)
+
+            redpy_pkg = pkg_mgr.packages['REDPy Repeating Earthquakes']
+            self.assertEqual(redpy_pkg.version, '0.1.0')
+
+            node_names = {cls.__name__ for cls in redpy_pkg.collectionNodeTemplates.values()}
+            self.assertEqual(
+                node_names,
+                {'RedpyDetectorNode', 'RedpyOutputNode', 'RedpyCatalogManageNode'},
+            )
+
+            import psysmon
+            if psysmon.wx_available:
+                td_plugins = pkg_mgr.plugins.get('TraceDisplay', [])
+                plugin_names = {cls.__name__ for cls in td_plugins}
+                self.assertIn('RedpyTriggerView', plugin_names)
+
+            # Verify zero module collision with psysmon_seismic/utils.py
+            import psysmon_redpy.redpy_utils as ru
+            self.assertTrue(hasattr(ru, 'write_redpy_config'))
+            if os.path.isdir(seismic_dir):
+                import psysmon_seismic.utils as su
+                self.assertIsNot(ru, su)
+
+            # Critical: redpy MUST NOT be imported at discovery / GUI startup!
+            self.assertNotIn('redpy', sys.modules)
+            self.assertNotIn('redpy.outputs.image', sys.modules)
+            self.assertEqual(matplotlib.get_backend(), backend_before)
+        finally:
+            for p in added_paths:
+                if p in sys.path:
+                    sys.path.remove(p)
+
+    # ------------------------------------------------------------------
+    # Test 02: Geometry Extraction & Virtual Array Centroids
+    # ------------------------------------------------------------------
+    def test_02_geometry_and_virtual_array_centroids(self):
+        from psysmon_redpy.redpy_utils import extract_channel_metadata, normalize_location
+
+        self.assertEqual(normalize_location(None), '')
+        self.assertEqual(normalize_location('--'), '')
+        self.assertEqual(normalize_location(' 00 '), '00')
+
+        # Physical mini-array stations AP231 (locations A, B, C) + AP232A/B/C + standalone STA9
+        project = _make_mock_project([
+            ('AP231', 'A', 47.10, 11.10),
+            ('AP231', 'B', 47.20, 11.20),
+            ('AP231', 'C', 47.30, 11.30),
+            ('AP232A', '00', 47.40, 11.40),
+            ('AP232B', '00', 47.60, 11.60),
+            ('STA9', '--', 47.80, 11.80),
+        ])
+
+        # Virtual stacked traces from ArrayStackingNode (AP231 with '', AP232 with '', STA9 with '--')
+        t0 = UTCDateTime('2025-01-01T00:00:00')
+        st = Stream([
+            Trace(np.zeros(100), {'network': 'XX', 'station': 'STA9', 'location': '--', 'channel': 'DPZ', 'starttime': t0}),
+            Trace(np.zeros(100), {'network': 'XX', 'station': 'AP232', 'location': '', 'channel': 'DPZ', 'starttime': t0}),
+            Trace(np.zeros(100), {'network': 'XX', 'station': 'AP231', 'location': '', 'channel': 'DPZ', 'starttime': t0}),
+        ])
+
+        meta = extract_channel_metadata(project=project, channels=None, stream=st)
+        self.assertEqual(meta['nsta'], 3)
+        # Alphabetical order: AP231, AP232, STA9
+        self.assertEqual(meta['station'], ['AP231', 'AP232', 'STA9'])
+        self.assertEqual(meta['location'], ['', '', ''])
+        # Centroids computed cleanly!
+        self.assertAlmostEqual(meta['stalats'][0], 47.20, places=5)
+        self.assertAlmostEqual(meta['stalons'][0], 11.20, places=5)
+        self.assertAlmostEqual(meta['stalats'][1], 47.50, places=5)
+        self.assertAlmostEqual(meta['stalons'][1], 11.50, places=5)
+        self.assertAlmostEqual(meta['stalats'][2], 47.80, places=5)
+        self.assertAlmostEqual(meta['stalons'][2], 11.80, places=5)
+
+        # Verify station_order override
+        meta_ord = extract_channel_metadata(
+            project=project, channels=None, stream=st, station_order='STA9, AP231, AP232'
+        )
+        self.assertEqual(meta_ord['station'], ['STA9', 'AP231', 'AP232'])
+
+    # ------------------------------------------------------------------
+    # Test 03: Config Generation Precedence, Template & Trailing Slash
+    # ------------------------------------------------------------------
+    def test_03_config_generation_precedence_and_trailing_slash(self):
+        from psysmon_redpy.redpy_utils import save_trigger_preset, write_redpy_config
+        from redpy.config import Config
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_cfg = os.path.join(tmpdir, 'base_template.cfg')
+            with open(base_cfg, 'w', encoding='utf-8') as fp:
+                fp.write(
+                    "[Settings]\n"
+                    "# Advanced niche keys not exposed in GUI\n"
+                    "fispanlow = -1.25  # inline comment test\n"
+                    "fispanhigh = 1.25\n"
+                    "fixedheight = True\n"
+                    "anotfile = /tmp/my_annotations.csv\n"
+                    "bokehendtime = now\n"
+                    "always_verbose = True\n"
+                    "# Keys that MUST be overridden by GUI / preset / pSysmon\n"
+                    "cmin = 0.55\n"
+                    "trigon = 9.9\n"
+                    "outputpath = /should/be/overridden\n"
+                    "nsta = 99\n"
+                )
+
+            preset_path = os.path.join(tmpdir, 'preset.json')
+            save_trigger_preset(preset_path, {
+                'trigon': 4.2,
+                'trigoff': 2.1,
+                'kurtmax': 65.0,
+                'samprate': 100.0,
+                'fmin': 1.5,
+                'fmax': 12.0,
+            })
+
+            gui_prefs = {
+                'title': 'Precedence Test',
+                'groupname': 'prec',
+                'cmin': 0.78,            # overrides base_cfg (0.55)
+                'trigon': 3.3,           # overridden by preset (4.2)
+                'nstac': 10,             # exceeds nsta=2 -> must clamp to 2!
+                'ncor': 5,               # exceeds nsta=2 -> must clamp to 2!
+                'teleok': 4,             # exceeds nsta=2 -> must clamp to 2!
+                'printsta': 7,           # exceeds nsta-1=1 -> must clamp to 1!
+                'filomin': 0.5,          # below fmin=1.5 -> must clamp to 1.5!
+                'fiupmax': 25.0,         # above fmax=12.0 -> must clamp to 12.0!
+                'station_offsets': '0,0.2,0.5',  # 3 != nsta=2 -> resets to '0'
+                'verbose': True,         # must NOT clobber always_verbose=True from base_cfg
+            }
+
+            chan_meta = {
+                'nsta': 2,
+                'station': ['S1', 'S2'],
+                'channel': ['EHZ', 'EHZ'],
+                'network': ['XX', 'XX'],
+                'location': ['', ''],
+                'stalats': [47.1, 47.2],
+                'stalons': [11.1, 11.2],
+            }
+
+            runs_dir = os.path.join(tmpdir, 'runs')  # intentionally NO trailing slash
+            h5_path = os.path.join(tmpdir, 'h5', 'prec.h5')
+            cfg_path = os.path.join(tmpdir, 'redpy_settings.cfg')
+
+            out_cfg, written = write_redpy_config(
+                pref_source=gui_prefs,
+                cfg_path=cfg_path,
+                h5_path=h5_path,
+                runs_dir=runs_dir,
+                groupname='prec',
+                channel_meta=chan_meta,
+                base_config_file=base_cfg,
+                trigger_preset_file=preset_path,
+            )
+
+            # Level 2 niche keys preserved
+            self.assertAlmostEqual(written['fispanlow'], -1.25)
+            self.assertAlmostEqual(written['fispanhigh'], 1.25)
+            self.assertTrue(written['fixedheight'])
+            self.assertEqual(written['anotfile'], '/tmp/my_annotations.csv')
+            self.assertEqual(written['bokehendtime'], 'now')
+            self.assertTrue(written['always_verbose'])
+
+            # Level 3 GUI overrides Level 2
+            self.assertAlmostEqual(written['cmin'], 0.78)
+
+            # Level 4 Preset overrides Level 3
+            self.assertAlmostEqual(written['trigon'], 4.2)
+            self.assertAlmostEqual(written['trigoff'], 2.1)
+            self.assertAlmostEqual(written['kurtmax'], 65.0)
+
+            # Level 5 pSysmon authoritative paths & trailing os.sep
+            self.assertTrue(written['outputpath'].endswith(os.sep))
+            self.assertEqual(written['nsta'], 2)
+            self.assertEqual(written['station'], 'S1,S2')
+
+            # Invariant clamping
+            self.assertEqual(written['nstac'], 2)
+            self.assertEqual(written['ncor'], 2)
+            self.assertEqual(written['teleok'], 2)
+            self.assertEqual(written['printsta'], 1)
+            self.assertAlmostEqual(written['filomin'], 1.5)
+            self.assertAlmostEqual(written['fiupmax'], 12.0)
+            self.assertEqual(written['offset'], '0')
+
+            # Verify upstream redpy.Config parses the generated file cleanly!
+            rcfg = Config(out_cfg)
+            self.assertEqual(rcfg.get('nsta'), 2)
+            self.assertEqual(rcfg.get('output_folder'), os.path.join(os.path.abspath(runs_dir), 'prec'))
+            self.assertAlmostEqual(rcfg.get('fispanlow'), -1.25)
+
+    # ------------------------------------------------------------------
+    # Test 04: Trigger Plugin Exact Parity, MaskedArrays & Preset I/O
+    # ------------------------------------------------------------------
+    def test_04_trigger_plugin_exact_parity_and_masked_arrays(self):
+        import psysmon
+        import psysmon_redpy.plugins_redpy_trigger as trig_mod
+        from psysmon_redpy.redpy_utils import load_trigger_preset, save_trigger_preset
+        from redpy.correlation import _calculate_fi as redpy_calc_fi
+
+        t0 = UTCDateTime('2025-01-01T00:00:00')
+        st = _build_synthetic_stream(
+            t0=t0,
+            duration=180.0,
+            sr=100.0,
+            stations=('STA1', 'STA2', 'STA3'),
+            family1_offsets=(40.0,),
+            spike_offsets=(90.0,),
+            tele_offsets=(135.0,),
+            noise_std=1.2,
+            seed=101,
+        )
+
+        # 1. Exact numerical parity of Frequency Index (np.abs(np.real(rfft)))
+        from scipy.fft import rfft as sp_rfft
+        winlen = 256
+        samprate = 100.0
+        sample_win = st[0].data[4000:4000 + winlen].copy()
+        plugin_fi, plugin_fft = trig_mod._calculate_fi_redpy(
+            sample_win, winlen, samprate, 1.0, 2.5, 5.0, 10.0
+        )
+        cfg_map = {
+            'winlen': winlen, 'samprate': samprate,
+            'filomin': 1.0, 'filomax': 2.5, 'fiupmin': 5.0, 'fiupmax': 10.0,
+        }
+        fake_det = SimpleNamespace(get=lambda k: cfg_map[k])
+        redpy_fi = redpy_calc_fi(fake_det, sp_rfft(sample_win))
+        self.assertAlmostEqual(plugin_fi, float(redpy_fi), places=12)
+
+        # 2. Network triggers & QC classification (accept, junk, tele)
+        params = {
+            'apply_redpy_bandpass': True,
+            'samprate': 100.0,
+            'fmin': 1.0,
+            'fmax': 10.0,
+            'trigalg': 'classicstalta',
+            'swin': 0.5,
+            'lwin': 5.0,
+            'trigon': 2.5,
+            'trigoff': 1.5,
+            'nstac': 2,
+            'winlen': 256,
+            'show_qc_classification': True,
+            'kurtwin': 4.0,
+            'kurtmax': 40.0,
+            'kurtfmax': 150.0,
+            'oratiomax': 0.25,
+            'filomin': 1.0,
+            'filomax': 2.5,
+            'fiupmin': 5.0,
+            'fiupmax': 10.0,
+            'telefi': -1.0,
+            'teleok': 2,
+            'enforce_edge_margin': True,
+        }
+        res = trig_mod.compute_network_triggers_and_qc(st, params)
+        statuses = {tr['status'] for tr in res['network_triggers']}
+        self.assertIn('accept', statuses, f"Expected accepted local event, got {res['network_triggers']}")
+        self.assertTrue(
+            ('junk' in statuses) or ('both' in statuses),
+            f"Expected junk spike classification, got {res['network_triggers']}",
+        )
+        self.assertTrue(
+            ('tele' in statuses) or ('both' in statuses),
+            f"Expected teleseism classification, got {res['network_triggers']}",
+        )
+
+        # 3. MaskedArray gap resilience
+        st_masked = st.copy()
+        arr = np.ma.array(st_masked[0].data.copy(), mask=False)
+        arr.mask[1000:1200] = True
+        st_masked[0].data = arr
+        res_masked = trig_mod.compute_network_triggers_and_qc(st_masked, params)
+        self.assertGreaterEqual(len(res_masked['network_triggers']), 1)
+
+        # 4. Min-max plot decimation preserves extrema & bounds output size
+        big_t = np.linspace(0.0, 1000.0, 250000)
+        big_v = np.sin(big_t)
+        big_v[123456] = 99.5
+        big_v[200001] = -42.5
+        dec_t, dec_v = trig_mod.decimate_minmax_for_plot(big_t, big_v, max_points=10000)
+        self.assertLessEqual(len(dec_t), 10000)
+        self.assertAlmostEqual(float(np.max(dec_v)), 99.5)
+        self.assertAlmostEqual(float(np.min(dec_v)), -42.5)
+
+        # 5. Identical replicated-trace warning detector
+        dup_st = Stream([st[0].copy(), st[0].copy()])
+        dup_st[1].stats.station = 'STA_DUP'
+        dups = trig_mod._detect_duplicate_traces(dup_st)
+        self.assertEqual(len(dups), 1)
+
+        # 6. Exact camelCase plotStation signature matching tracedisplay.py:1617
+        if psysmon.wx_available:
+            sig = inspect.signature(trig_mod.RedpyTriggerView.plotStation)
+            self.assertEqual(
+                list(sig.parameters.keys()),
+                ['self', 'displayManager', 'dataManager', 'station'],
+            )
+
+        # 7. JSON preset save / load round-trip
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pfile = os.path.join(tmpdir, 'test_preset.json')
+            save_trigger_preset(pfile, params)
+            loaded = load_trigger_preset(pfile)
+            self.assertEqual(loaded['trigalg'], 'classicstalta')
+            self.assertAlmostEqual(loaded['swin'], 0.5)
+            self.assertEqual(loaded['winlen'], 256)
+            self.assertNotIn('apply_redpy_bandpass', loaded)
+
+    # ------------------------------------------------------------------
+    # Test 05: Backfill TimeWindowLooper, Checkpoints & ResultBag CSVs
+    # ------------------------------------------------------------------
+    def test_05_backfill_time_window_looper_and_checkpoints(self):
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stations = ('STA1', 'STA2', 'STA3')
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            channels = _make_mock_channels(stations)
+
+            node = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                node,
+                groupname='bf_test',
+                checkpoint_outputs_every_n_windows=1,
+            )
+
+            log_handler = _ListLogHandler()
+            prev_level = node.logger.level
+            node.logger.setLevel(logging.INFO)
+            node.logger.addHandler(log_handler)
+            try:
+                node.initialize()
+
+                # Window 1 (3 repeating events) & Window 2 (3 repeating events)
+                t0 = UTCDateTime('2025-02-01T00:00:00')
+                t1 = t0 + 600.0
+                t2 = t1 + 600.0
+
+                st1 = _build_synthetic_stream(
+                    t0 - 30.0, duration=660.0, stations=stations,
+                    family1_offsets=(120.0, 280.0, 460.0), seed=11,
+                )
+                st2 = _build_synthetic_stream(
+                    t1 - 30.0, duration=660.0, stations=stations,
+                    family1_offsets=(120.0, 280.0, 460.0), seed=12,
+                )
+
+                node.execute(stream=st1, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+                # Checkpoint after window 1 should have created catalog / overview!
+                run_dir = os.path.join(tmpdir, 'redpy', 'runs', 'bf_test')
+                self.assertTrue(os.path.isfile(os.path.join(run_dir, 'overview.html')))
+
+                node.execute(stream=st2, process_limits=(t1, t2), channels=channels, output_dir=tmpdir)
+                node.cleanup()
+
+                # Verify HDF5, HTML, catalog.txt, PNGs, and ResultBag TableResults
+                h5_file = os.path.join(tmpdir, 'redpy', 'h5', 'bf_test.h5')
+                self.assertTrue(os.path.isfile(h5_file))
+                self.assertTrue(os.path.isfile(os.path.join(run_dir, 'catalog.txt')))
+                self.assertTrue(os.path.isfile(os.path.join(run_dir, 'overview.html')))
+
+                # Verify structured per-window progress logs
+                joined_logs = '\n'.join(log_handler.messages)
+                self.assertIn('[REDPy]', joined_logs)
+                self.assertIn('window 1', joined_logs)
+                self.assertIn('window 2', joined_logs)
+
+                # Verify ResultBag populated and saves clean CSVs
+                res_names = [r.name for r in node.result_bag.results]
+                self.assertIn('redpy_repeaters', res_names)
+                self.assertIn('redpy_families', res_names)
+                for res in node.result_bag.results:
+                    res.base_output_dir = tmpdir
+                    res.save()
+                    saved_path = os.path.join(res.output_dir, res.filename)
+                    self.assertTrue(os.path.isfile(saved_path))
+                    self.assertGreater(os.path.getsize(saved_path), 0)
+            finally:
+                node.logger.removeHandler(log_handler)
+                node.logger.setLevel(prev_level)
+
+    # ------------------------------------------------------------------
+    # Test 06: skip_redpy_filter, 400 Hz -> 100 Hz Decimation & Missing Station
+    # ------------------------------------------------------------------
+    def test_06_skip_redpy_filter_decimation_and_missing_station(self):
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from redpy.detector import Detector
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stations = ('STA1', 'STA2', 'STA3')
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            channels = _make_mock_channels(stations)
+
+            node = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                node,
+                groupname='decim_test',
+                skip_redpy_filter=True,
+                samprate=100.0,
+                nstac=2,
+                ncor=2,
+                generate_outputs=False,
+            )
+
+            t0 = UTCDateTime('2025-03-01T00:00:00')
+            t1 = t0 + 600.0
+            # Build 400 Hz pre-filtered stream with STA3 completely absent (outage!)
+            st_400 = _build_synthetic_stream(
+                t0 - 30.0,
+                duration=660.0,
+                sr=400.0,
+                stations=('STA1', 'STA2'),
+                family1_offsets=(120.0, 260.0, 420.0),
+                seed=21,
+            )
+            st_400.filter('bandpass', freqmin=1.0, freqmax=10.0, corners=4, zerophase=False)
+
+            node.initialize()
+            node.execute(stream=st_400, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+            node.cleanup()
+
+            cfg_path = os.path.join(tmpdir, 'redpy', 'redpy_settings.cfg')
+            det = Detector(configfile=cfg_path, verbose=False, opened=True)
+            try:
+                self.assertEqual(det.get('nsta'), 3)
+                self.assertGreaterEqual(len(det), 1, "Expected >=1 repeating family after 400->100 Hz decimation + missing STA3")
+                self.assertGreaterEqual(len(det.get('rtable')), 2)
+            finally:
+                det.close()
+
+    # ------------------------------------------------------------------
+    # Test 07: Adapter deepcopy During Detector.expand()
+    # ------------------------------------------------------------------
+    def test_07_adapter_deepcopy_during_detector_expand(self):
+        from psysmon_redpy.redpy_adapter import create_psysmon_waveform_adapter, redpy_runtime_context
+        from psysmon_redpy.redpy_utils import write_redpy_config
+        from redpy.detector import Detector
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chan_meta = {
+                'nsta': 2,
+                'station': ['S1', 'S2'],
+                'channel': ['EHZ', 'EHZ'],
+                'network': ['XX', 'XX'],
+                'location': ['00', '00'],
+                'stalats': [47.1, 47.2],
+                'stalons': [11.1, 11.2],
+            }
+            cfg1, _ = write_redpy_config(
+                pref_source={'groupname': 'exp1', 'winlen': 256, 'samprate': 100.0, 'max_famlen': 2000},
+                cfg_path=os.path.join(tmpdir, 'c1.cfg'),
+                h5_path=os.path.join(tmpdir, 'h5', 'exp1.h5'),
+                runs_dir=os.path.join(tmpdir, 'runs'),
+                groupname='exp1',
+                channel_meta=chan_meta,
+            )
+
+            chan_meta_3 = {
+                'nsta': 3,
+                'station': ['S1', 'S2', 'S3'],
+                'channel': ['EHZ', 'EHZ', 'EHZ'],
+                'network': ['XX', 'XX', 'XX'],
+                'location': ['00', '00', '00'],
+                'stalats': [47.1, 47.2, 47.3],
+                'stalons': [11.1, 11.2, 11.3],
+            }
+            cfg2, _ = write_redpy_config(
+                pref_source={'groupname': 'exp2', 'winlen': 256, 'samprate': 100.0, 'max_famlen': 4000},
+                cfg_path=os.path.join(tmpdir, 'c2.cfg'),
+                h5_path=os.path.join(tmpdir, 'h5', 'exp2.h5'),
+                runs_dir=os.path.join(tmpdir, 'runs'),
+                groupname='exp2',
+                channel_meta=chan_meta_3,
+            )
+
+            t0 = UTCDateTime('2025-04-01T00:00:00')
+            st = _build_synthetic_stream(t0, duration=300.0, stations=('S1', 'S2'), seed=31)
+
+            with redpy_runtime_context():
+                det = Detector(configfile=cfg1, verbose=False, opened=False)
+                det.initialize(overwrite=True)
+                try:
+                    adapter = create_psysmon_waveform_adapter(det, stream=st)
+                    det.waveforms = adapter
+
+                    # Verify custom __deepcopy__ keeps shallow stream reference and does not crash
+                    adapter_copy = copy.deepcopy(adapter)
+                    self.assertIs(adapter_copy.stream, adapter.stream)
+
+                    # Exercise upstream Detector.expand(Config(cfg2)) which invokes deepcopy(self)!
+                    from redpy.config import Config
+                    det.expand(Config(cfg2), update_outputs=False)
+                    self.assertTrue(os.path.isfile(os.path.join(tmpdir, 'h5', 'exp2.h5')))
+                finally:
+                    det.close()
+
+    # ------------------------------------------------------------------
+    # Test 08: Chunked-Mode Guard, Dual-Looper Buffers & 0-Event Cleanup
+    # ------------------------------------------------------------------
+    def test_08_chunked_mode_guard_and_dual_looper_buffers(self):
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+
+        node = RedpyDetectorNode()
+        node.pref_manager.set_value('winlen', 1024)
+        node.pref_manager.set_value('samprate', 100.0)
+        node.pref_manager.set_value('lwin', 8.0)
+        node.pref_manager.set_value('station_offsets', '0,1.5,3.0')
+
+        # Under TimeWindowLooper parent
+        node.parent = SimpleNamespace(
+            name='TimeWindowLooper',
+            name_slug='time_window_looper',
+            pref_manager=SimpleNamespace(get_value=lambda k: True if k == 'chunked' else 0.0),
+        )
+        tw_pre = node.pre_stream_length
+        tw_post = node.post_stream_length
+        self.assertAlmostEqual(tw_pre, 30.72 + 15.36 + 5.0, places=2)
+        self.assertAlmostEqual(tw_post, 30.72 + 3.0 + 5.0, places=2)
+
+        # Under EventLooper parent (catfill needs wider 4*atrig / 5*atrig + maxdt buffers)
+        node.parent = SimpleNamespace(name='EventLooper', name_slug='event_looper')
+        ev_pre = node.pre_stream_length
+        ev_post = node.post_stream_length
+        self.assertGreater(ev_pre, tw_pre)
+        self.assertGreater(ev_post, tw_post)
+        self.assertAlmostEqual(ev_pre, 4.0 * 30.72 + 5.0, places=2)
+        self.assertAlmostEqual(ev_post, 5.0 * 30.72 + 3.0 + 5.0, places=2)
+
+        # Verify chunked-mode rejection
+        with tempfile.TemporaryDirectory() as tmpdir:
+            node.parent = SimpleNamespace(
+                name='TimeWindowLooper',
+                name_slug='time_window_looper',
+                pref_manager=SimpleNamespace(get_value=lambda k: True if k == 'chunked' else 10.0),
+            )
+            handler = _ListLogHandler()
+            node.logger.addHandler(handler)
+            try:
+                node.initialize()
+                t0 = UTCDateTime('2025-05-01T00:00:00')
+                st = _build_synthetic_stream(t0, duration=120.0, stations=('STA1',), seed=41)
+                node.execute(stream=st, process_limits=(t0, t0 + 120.0), output_dir=tmpdir)
+                self.assertTrue(node._chunked_aborted)
+                self.assertIsNone(node._detector)
+                self.assertIn('chunked', '\n'.join(handler.messages).lower())
+                # 0-event / aborted cleanup must no-op cleanly without error
+                node.cleanup()
+            finally:
+                node.logger.removeHandler(handler)
+
+    # ------------------------------------------------------------------
+    # Test 09: EventLooper catfill Mode (force_trigger=True & False)
+    # ------------------------------------------------------------------
+    def test_09_event_looper_catfill_mode(self):
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from redpy.detector import Detector
+
+        stations = ('STA1', 'STA2', 'STA3')
+        channels = _make_mock_channels(stations)
+        t0 = UTCDateTime('2025-06-01T00:00:00')
+        ev_offsets = (100.0, 260.0, 420.0)
+        full_st = _build_synthetic_stream(
+            t0, duration=600.0, stations=stations, family1_offsets=ev_offsets, seed=51
+        )
+
+        for force_flag in (True, False):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                project = _make_mock_project(
+                    [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                    data_dir=tmpdir,
+                )
+                node = RedpyDetectorNode(project=project)
+                node.parent = SimpleNamespace(name='EventLooper', name_slug='event_looper')
+                _configure_fast_detector_node(
+                    node,
+                    groupname=f'cat_{force_flag}',
+                    force_trigger=force_flag,
+                    generate_outputs=False,
+                )
+
+                node.initialize()
+                for ev_off in ev_offsets:
+                    ev_t = t0 + ev_off
+                    ev_obj = SimpleNamespace(start_time=ev_t, end_time=ev_t + 3.0)
+                    ev_st = full_st.slice(ev_t - 45.0, ev_t + 55.0).copy()
+                    node.execute(
+                        stream=ev_st,
+                        process_limits=(ev_t, ev_t + 3.0),
+                        event=ev_obj,
+                        channels=channels,
+                        output_dir=tmpdir,
+                    )
+                node.cleanup()
+
+                cfg_path = os.path.join(tmpdir, 'redpy', 'redpy_settings.cfg')
+                det = Detector(configfile=cfg_path, verbose=False, opened=True)
+                try:
+                    self.assertGreaterEqual(
+                        len(det), 1,
+                        f"EventLooper catfill (force_trigger={force_flag}) failed to form family",
+                    )
+                    self.assertGreaterEqual(len(det.get('rtable')), 2)
+                finally:
+                    det.close()
+
+    # ------------------------------------------------------------------
+    # Test 10: resume_existing HDF5 & Out-of-Order ptime Warning
+    # ------------------------------------------------------------------
+    def test_10_resume_existing_h5_and_out_of_order_warning(self):
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from redpy.detector import Detector
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stations = ('STA1', 'STA2', 'STA3')
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            channels = _make_mock_channels(stations)
+
+            t0 = UTCDateTime('2025-07-01T01:00:00')
+            t1 = t0 + 600.0
+            t2 = t1 + 600.0
+
+            # Run 1: initialize_new on [t0, t1]
+            node1 = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(node1, groupname='res_test', generate_outputs=False)
+            node1.initialize()
+            st1 = _build_synthetic_stream(
+                t0 - 30.0, duration=660.0, stations=stations,
+                family1_offsets=(120.0, 280.0, 440.0), seed=61,
+            )
+            node1.execute(stream=st1, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+            node1.cleanup()
+
+            cfg_path = os.path.join(tmpdir, 'redpy', 'redpy_settings.cfg')
+            det = Detector(configfile=cfg_path, verbose=False, opened=True)
+            n_rep_after_1 = len(det.get('rtable'))
+            det.close()
+            self.assertGreaterEqual(n_rep_after_1, 2)
+
+            # Run 2a: Check out-of-order ptime warning when feeding an earlier window
+            node_warn = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                node_warn,
+                groupname='res_test',
+                run_mode='resume_existing',
+                existing_redpy_dir=tmpdir,
+                generate_outputs=False,
+                expire_orphans='false',
+            )
+            handler = _ListLogHandler()
+            node_warn.logger.addHandler(handler)
+            try:
+                node_warn.initialize()
+                t_early = t0 - 600.0
+                st_early = _build_synthetic_stream(t_early - 30.0, duration=660.0, stations=stations, seed=62)
+                node_warn.execute(stream=st_early, process_limits=(t_early, t0), channels=channels, output_dir=tmpdir)
+                node_warn.cleanup()
+                self.assertIn('ptime', '\n'.join(handler.messages).lower())
+            finally:
+                node_warn.logger.removeHandler(handler)
+
+            # Run 2b: Chronological resume on [t1, t2] appends new repeaters without overwriting
+            node2 = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                node2,
+                groupname='res_test',
+                run_mode='resume_existing',
+                existing_redpy_dir=tmpdir,
+                generate_outputs=False,
+            )
+            node2.initialize()
+            st2 = _build_synthetic_stream(
+                t1 - 30.0, duration=660.0, stations=stations,
+                family1_offsets=(120.0, 280.0, 440.0), seed=63,
+            )
+            node2.execute(stream=st2, process_limits=(t1, t2), channels=channels, output_dir=tmpdir)
+            node2.cleanup()
+
+            det2 = Detector(configfile=cfg_path, verbose=False, opened=True)
+            try:
+                self.assertGreater(len(det2.get('rtable')), n_rep_after_1)
+            finally:
+                det2.close()
+
+    # ------------------------------------------------------------------
+    # Test 11: RedpyOutputNode Reports (.npy), PDFs, Junk Plots & Zero Leaks
+    # ------------------------------------------------------------------
+    def test_11_output_node_reports_pdfs_and_junk(self):
+        import matplotlib.pyplot as plt
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_output import RedpyOutputNode, parse_family_list
+
+        self.assertEqual(parse_family_list('0, 2, 4-6', 10), [0, 2, 4, 5, 6])
+        self.assertEqual(parse_family_list('all', 3), [0, 1, 2])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stations = ('STA1', 'STA2', 'STA3')
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            channels = _make_mock_channels(stations)
+
+            # Populate HDF5 with 1 family AND 1 junk spike
+            det_node = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                det_node, groupname='out_test', kurtmax=40.0, generate_outputs=False
+            )
+            t0 = UTCDateTime('2025-08-01T00:00:00')
+            t1 = t0 + 600.0
+            st = _build_synthetic_stream(
+                t0 - 30.0, duration=660.0, stations=stations,
+                family1_offsets=(100.0, 220.0, 340.0),
+                spike_offsets=(480.0,),
+                seed=71,
+            )
+            det_node.initialize()
+            det_node.execute(stream=st, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+            det_node.cleanup()
+
+            plt.close('all')
+            out_node = RedpyOutputNode(project=project)
+            out_node.pref_manager.set_value('redpy_dir', tmpdir)
+            out_node.pref_manager.set_value('run_force_plot', True)
+            out_node.pref_manager.set_value('plotall', True)
+            out_node.pref_manager.set_value('create_reports', True)
+            out_node.pref_manager.set_value('report_families', 'all')
+            out_node.pref_manager.set_value('report_ordered', True)
+            out_node.pref_manager.set_value('matrixtofile', True)
+            out_node.pref_manager.set_value('create_pdf_overview', True)
+            out_node.pref_manager.set_value('pdf_minmembers', 2)
+            out_node.pref_manager.set_value('create_pdf_family', True)
+            out_node.pref_manager.set_value('pdf_family_list', '0')
+            out_node.pref_manager.set_value('plot_junk', True)
+            out_node.pref_manager.set_value('export_result_bag', True)
+
+            out_node.execute()
+
+            run_dir = os.path.join(tmpdir, 'redpy', 'runs', 'out_test')
+            self.assertTrue(os.path.isfile(os.path.join(run_dir, 'overview.html')))
+            self.assertTrue(os.path.isfile(os.path.join(run_dir, 'overview.pdf')))
+            self.assertTrue(os.path.isfile(os.path.join(run_dir, 'families', 'fam0.pdf')))
+            self.assertTrue(os.path.isfile(os.path.join(run_dir, 'reports', '0-report.html')))
+            # Verify .npy correlation matrix exported in reports/
+            npy_files = [
+                f for f in os.listdir(os.path.join(run_dir, 'reports')) if f.endswith('.npy')
+            ]
+            self.assertGreaterEqual(len(npy_files), 1)
+            # Verify junk catalog & images
+            self.assertTrue(os.path.isfile(os.path.join(run_dir, 'catalog_junk.txt')))
+            # Verify zero leaked Matplotlib figures
+            self.assertEqual(len(plt.get_fignums()), 0)
+
+    # ------------------------------------------------------------------
+    # Test 12: RedpyCatalogManageNode (NumPy 2.4 np.in1d, Dry-Run, Compare)
+    # ------------------------------------------------------------------
+    def test_12_catalog_manage_node_numpy24_and_compare(self):
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_manage import RedpyCatalogManageNode
+        from redpy.detector import Detector
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stations = ('STA1', 'STA2', 'STA3')
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            channels = _make_mock_channels(stations)
+
+            # Create 2 distinct families (fam A: 4 members, fam B: 2 members) + 1 junk spike
+            det_node = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                det_node, groupname='mgt_test', kurtmax=40.0, generate_outputs=False
+            )
+            t0 = UTCDateTime('2025-09-01T00:00:00')
+            t1 = t0 + 600.0
+            st = _build_synthetic_stream(
+                t0 - 30.0,
+                duration=660.0,
+                stations=stations,
+                family2_offsets=(80.0, 160.0),
+                family1_offsets=(240.0, 320.0, 400.0, 480.0),
+                spike_offsets=(545.0,),
+                seed=81,
+            )
+            det_node.initialize()
+            det_node.execute(stream=st, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+            det_node.cleanup()
+
+            cfg_path = os.path.join(tmpdir, 'redpy', 'redpy_settings.cfg')
+            det = Detector(configfile=cfg_path, verbose=False, opened=True)
+            try:
+                n_fams_init = len(det)
+                n_junk_init = len(det.get('jtable'))
+            finally:
+                det.close()
+            self.assertEqual(n_fams_init, 2, f"Expected 2 distinct families, got {n_fams_init}")
+            self.assertGreaterEqual(n_junk_init, 1)
+
+            # 1. Safe default: listonly=True dry-run must NOT mutate HDF5!
+            mgt_dry = RedpyCatalogManageNode(project=project)
+            self.assertTrue(mgt_dry.pref_manager.get_value('listonly'))
+            mgt_dry.pref_manager.set_value('redpy_dir', tmpdir)
+            mgt_dry.pref_manager.set_value('remove_small_families', True)
+            mgt_dry.pref_manager.set_value('minmembers', 3)
+            mgt_dry.pref_manager.set_value('regenerate_outputs', False)
+            mgt_dry.execute()
+
+            det = Detector(configfile=cfg_path, verbose=False, opened=True)
+            try:
+                self.assertEqual(len(det), 2, "listonly=True dry-run unexpectedly deleted families!")
+            finally:
+                det.close()
+
+            # 2. CSV catalog comparison -> writes <looper_dir>/redpy/matches.csv
+            cmp_csv = os.path.join(tmpdir, 'external_cat.csv')
+            with open(cmp_csv, 'w', encoding='utf-8') as fp:
+                fp.write('Time\n')
+                fp.write(f'{(t0 + 80.0).isoformat()}\n')
+                fp.write(f'{(t0 + 240.0).isoformat()}\n')
+
+            mgt_cmp = RedpyCatalogManageNode(project=project)
+            mgt_cmp.pref_manager.set_value('redpy_dir', tmpdir)
+            mgt_cmp.pref_manager.set_value('compare_source', 'csv_file')
+            mgt_cmp.pref_manager.set_value('compare_csv_file', cmp_csv)
+            mgt_cmp.pref_manager.set_value('regenerate_outputs', False)
+            mgt_cmp.execute()
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, 'redpy', 'matches.csv')))
+
+            # 3. Actual pruning (listonly=False) + clear_junk=True (exercises NumPy 2.4 np.in1d shim!)
+            mgt_prune = RedpyCatalogManageNode(project=project)
+            mgt_prune.pref_manager.set_value('redpy_dir', tmpdir)
+            mgt_prune.pref_manager.set_value('remove_small_families', True)
+            mgt_prune.pref_manager.set_value('minmembers', 3)
+            mgt_prune.pref_manager.set_value('listonly', False)
+            mgt_prune.pref_manager.set_value('clear_junk', True)
+            mgt_prune.pref_manager.set_value('regenerate_outputs', False)
+            mgt_prune.execute()
+
+            det = Detector(configfile=cfg_path, verbose=False, opened=True)
+            try:
+                self.assertEqual(len(det), 1, "Small 2-member family should have been pruned")
+                self.assertEqual(len(det.get('jtable')), 0, "Junk table should be empty")
+            finally:
+                det.close()
+
+            # 4. Explicit removal of remaining family 0 (directly hits redpy/detector.py:1026 np.in1d!)
+            mgt_rem = RedpyCatalogManageNode(project=project)
+            mgt_rem.pref_manager.set_value('redpy_dir', tmpdir)
+            mgt_rem.pref_manager.set_value('remove_families', '0')
+            mgt_rem.pref_manager.set_value('regenerate_outputs', False)
+            mgt_rem.execute()
+
+            det = Detector(configfile=cfg_path, verbose=False, opened=True)
+            try:
+                self.assertEqual(len(det), 0)
+                self.assertGreaterEqual(len(det.get('dtable')), 1)
+            finally:
+                det.close()
+
+    # ------------------------------------------------------------------
+    # Test 13: SQL EventCatalog Bulk Export, Zero-Padded Tags & Guard
+    # ------------------------------------------------------------------
+    def test_13_sql_event_catalog_bulk_export_tags_and_guard(self):
+        from sqlalchemy import Column, Integer, create_engine
+        from sqlalchemy.orm import declarative_base, sessionmaker
+
+        import psysmon.packages.event as event_pkg
+        import psysmon.packages.event.core as event_core
+        from psysmon_redpy.redpy_utils import export_to_psysmon_event_catalog, load_psysmon_event_times
+
+        # Build an in-memory SQLite replica of pSysmon's REAL event tables
+        Base = declarative_base()
+
+        class GeomRecStreamStub(Base):
+            __tablename__ = 'geom_rec_stream'
+            id = Column(Integer, primary_key=True, autoincrement=True)
+
+        tables = event_pkg.databaseFactory(Base)
+        engine = create_engine('sqlite:///:memory:')
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine)
+
+        db_tables = {t.__tablename__: t for t in tables}
+        sql_project = SimpleNamespace(
+            dbTables=db_tables,
+            getDbSession=lambda: Session(),
+            activeUser=SimpleNamespace(agency_uri='test.agency', author_uri='tester'),
+        )
+
+        # Build a lightweight mock Detector with 12 families (so fam_00001 AND fam_00010 exist!)
+        # and short window (winlen=64, samprate=100 -> 0.64s < 1.0s to prove >=1.01s floor!)
+        import matplotlib.dates as mdates
+
+        base_t = UTCDateTime('2025-10-01T00:00:00')
+        n_fams = 12
+        n_rep = n_fams * 2  # 2 repeaters per family = 24 repeaters
+        rtimes_mpl = np.array([mdates.date2num((base_t + i * 30.0).datetime) for i in range(n_rep)])
+        win_starts = np.zeros(n_rep, dtype=np.float64)
+        r_ids = np.arange(1, n_rep + 1, dtype=np.int64)
+        fi_arr = np.full((n_rep, 2), 0.35, dtype=np.float64)
+        amp_arr = np.full((n_rep, 2), 120.0, dtype=np.float64)
+
+        class _FakeTable:
+            def __init__(self, n):
+                self._n = n
+            def __len__(self):
+                return self._n
+
+        class _FakeDetector:
+            def __len__(self):
+                return n_fams
+            def get(self, key, col=None, row=None):
+                if key == 'groupname':
+                    return 'sqlgrp'
+                if key == 'title':
+                    return 'SQL Test'
+                if key == 'samprate':
+                    return 100.0
+                if key == 'winlen':
+                    return 64  # 0.64 s -> exporter MUST clamp duration to >= 1.01 s!
+                if key == 'printsta':
+                    return 0
+                if key == 'ptrig':
+                    return 0.96
+                if key == 'rtable':
+                    if col is None:
+                        return _FakeTable(n_rep)
+                    return {
+                        'startTimeMPL': rtimes_mpl,
+                        'windowStart': win_starts,
+                        'id': r_ids,
+                        'FI': fi_arr,
+                        'windowAmp': amp_arr,
+                    }[col]
+                if key == 'ftable' and col == 'core':
+                    return int(row * 2)
+                if key == 'otable':
+                    return _FakeTable(0)
+                raise KeyError((key, col))
+            def get_members(self, fnum):
+                return np.array([fnum * 2, fnum * 2 + 1], dtype=np.int64)
+
+        fake_det = _FakeDetector()
+
+        # 1. Initial bulk export into dedicated catalog 'redpy_sqlgrp'
+        n_written = export_to_psysmon_event_catalog(
+            fake_det, sql_project, catalog_name='', export_mode='replace_catalog'
+        )
+        self.assertEqual(n_written, 24)
+
+        # 2. Reload via pSysmon Library with EventLooper's min_event_length=1 AND tag='fam_00001'
+        lib = event_core.Library('test_lib')
+        lib.load_catalog_from_db(sql_project, name='redpy_sqlgrp')
+        cat = lib.catalogs['redpy_sqlgrp']
+        cat.load_events(project=sql_project, min_event_length=1, event_tags=['fam_00001'])
+
+        # Must return ONLY fam_00001 (2 events) and NOT fam_00010 / fam_00011!
+        self.assertEqual(len(cat.events), 2)
+        for ev in cat.events:
+            self.assertGreaterEqual(ev.end_time - ev.start_time, 1.01 - 1e-6)
+            self.assertIn('REDPy fam 1', ev.description)
+            self.assertIn('fam_00001', ev.tags)
+            self.assertEqual(ev.author_uri, 'redpy')
+
+        # 3. Verify load_psysmon_event_times helper works end-to-end
+        all_times = load_psysmon_event_times(sql_project, 'redpy_sqlgrp')
+        self.assertEqual(len(all_times), 24)
+
+        # 4. Verify append_new deduplicates existing public_ids
+        n_appended = export_to_psysmon_event_catalog(
+            fake_det, sql_project, catalog_name='redpy_sqlgrp', export_mode='append_new'
+        )
+        self.assertEqual(n_appended, 0)
+
+        # 5. Verify replace_catalog refreshes cleanly on REDPy-managed catalog
+        n_replaced = export_to_psysmon_event_catalog(
+            fake_det, sql_project, catalog_name='redpy_sqlgrp', export_mode='replace_catalog'
+        )
+        self.assertEqual(n_replaced, 24)
+        self.assertEqual(len(load_psysmon_event_times(sql_project, 'redpy_sqlgrp')), 24)
+
+        # 6. Verify OVERWRITE GUARD refuses to replace a non-REDPy manual catalog!
+        manual_cat = event_core.Catalog(
+            name='manual_picks',
+            description='Human analyst picks',
+            agency_uri='test.agency',
+            author_uri='human_analyst',
+        )
+        manual_cat.add_events([
+            event_core.Event(
+                start_time=base_t,
+                end_time=base_t + 5.0,
+                description='Manual quake',
+                author_uri='human_analyst',
+            )
+        ])
+        manual_cat.write_to_database(sql_project, bulk_insert=True)
+
+        n_refused = export_to_psysmon_event_catalog(
+            fake_det, sql_project, catalog_name='manual_picks', export_mode='replace_catalog'
+        )
+        self.assertEqual(n_refused, 0)
+        # Confirm original manual event is completely intact!
+        self.assertEqual(len(load_psysmon_event_times(sql_project, 'manual_picks')), 1)
+
+    # ------------------------------------------------------------------
+    # Test 14: Node Pickling & ProjectFileEncoder / Decoder JSON Round-Trip
+    # ------------------------------------------------------------------
+    def test_14_node_pickling_and_json_roundtrip(self):
+        import psysmon.core.json_util as json_util
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_manage import RedpyCatalogManageNode
+        from psysmon_redpy.redpy_output import RedpyOutputNode
+
+        det_node = RedpyDetectorNode()
+        det_node.pref_manager.set_value('groupname', 'roundtrip_grp')
+        det_node.pref_manager.set_value('cmin', 0.82)
+        det_node.pref_manager.set_value('base_config_file', '/tmp/custom.cfg')
+        det_node.pref_manager.set_value('checkpoint_outputs_every_n_windows', 7)
+
+        out_node = RedpyOutputNode()
+        out_node.pref_manager.set_value('report_families', '0,2-5')
+        out_node.pref_manager.set_value('create_pdf_overview', True)
+
+        mgt_node = RedpyCatalogManageNode()
+        mgt_node.pref_manager.set_value('minmembers', 12)
+        mgt_node.pref_manager.set_value('listonly', True)
+
+        for node, checks in (
+            (det_node, [('groupname', 'roundtrip_grp'), ('cmin', 0.82), ('base_config_file', '/tmp/custom.cfg'), ('checkpoint_outputs_every_n_windows', 7)]),
+            (out_node, [('report_families', '0,2-5'), ('create_pdf_overview', True)]),
+            (mgt_node, [('minmembers', 12), ('listonly', True)]),
+        ):
+            # 1. Pickle round-trip (used by cecSubProcess.py)
+            unpickled = pickle.loads(pickle.dumps(node))
+            self.assertEqual(unpickled.__class__, node.__class__)
+            for key, expected in checks:
+                self.assertEqual(unpickled.pref_manager.get_value(key), expected)
+
+            # 2. pSysmon CollectionFileEncoder -> CollectionFileDecoder round-trip (collection JSON save/load)
+            encoded = json.dumps(node, cls=json_util.CollectionFileEncoder)
+            self.assertNotIn('MISSING CONVERTER', encoded)
+            decoder_cls = json_util.get_collection_decoder('1.0.0')
+            decoded = json.loads(encoded, cls=decoder_cls)
+            self.assertIsInstance(decoded, node.__class__)
+            for key, expected in checks:
+                self.assertEqual(decoded.pref_manager.get_value(key), expected)
+
+    # ------------------------------------------------------------------
+    # Test 15: RedpyTriggerViewNode Matplotlib 3.10 Annotation Safety
+    # ------------------------------------------------------------------
+    def test_15_viewnode_matplotlib310_annotations(self):
+        import matplotlib.figure as mpl_fig
+        import psysmon
+
+        if not psysmon.wx_available:
+            self.skipTest('wxPython not available')
+
+        from psysmon_redpy.plugins_redpy_trigger import RedpyTriggerViewNode
+        import psysmon.gui.view.viewnode as psy_viewnode
+
+        # Exercise RedpyTriggerViewNode plotting and Matplotlib-3.10-safe
+        # annotation methods headlessly on a genuine Matplotlib Figure/Axes
+        # without requiring an X11 server or wx.Panel C++ parent!
+        fig = mpl_fig.Figure()
+        ax = fig.add_subplot(111)
+
+        class _HeadlessViewNodeProxy:
+            _clear_dynamic_artists = RedpyTriggerViewNode._clear_dynamic_artists
+            plot = RedpyTriggerViewNode.plot
+            plot_annotation_vline = RedpyTriggerViewNode.plot_annotation_vline
+            plot_annotation_vspan = RedpyTriggerViewNode.plot_annotation_vspan
+            clear_annotation_artist = RedpyTriggerViewNode.clear_annotation_artist
+            get_annotation_artist = psy_viewnode.ViewNode.get_annotation_artist
+            setYLimits = RedpyTriggerViewNode.setYLimits
+            setXLimits = RedpyTriggerViewNode.setXLimits
+
+            def __init__(self, axes):
+                self.axes = axes
+                self.annotation_artists = []
+                self.cft_line = None
+                self.trigon_line = None
+                self.trigoff_line = None
+                self._dynamic_artists = []
+
+        node = _HeadlessViewNodeProxy(ax)
+
+        # 1. Exercise plot() with CF curve, channel spans, network triggers & labels
+        times = np.linspace(1000.0, 1100.0, 500)
+        cft = 1.0 + 3.0 * np.exp(-((times - 1050.0) / 2.0) ** 2)
+        node.plot(
+            cft_pair=(times, cft),
+            channel_onsets=[(1048.0, 1052.0)],
+            network_triggers=[{
+                'timestamp': 1050.0,
+                'status': 'accept',
+                'win_start': 1049.0,
+                'win_end': 1059.0,
+                'mean_fi': 0.25,
+                'max_k_data': 12.0,
+            }],
+            params={
+                'trigon': 3.0,
+                'trigoff': 2.0,
+                'y_scale': 'linear',
+                'show_channel_triggers': True,
+                'show_corr_window': True,
+                'show_qc_labels': True,
+            },
+        )
+        self.assertIsNotNone(node.cft_line)
+
+        # 2. Exercise plot_annotation_vline (both WITH and WITHOUT label) and update
+        node.plot_annotation_vline(x=1020.0, parent_rid='pick', key='p1', color='blue')
+        node.plot_annotation_vline(x=1025.0, parent_rid='pick', key='p1', color='blue')
+        node.plot_annotation_vline(x=1030.0, parent_rid='pick', key='p2', color='green', label='P')
+
+        # 3. Exercise plot_annotation_vspan (used by `show events`)
+        node.plot_annotation_vspan(x_start=1040.0, x_end=1060.0, parent_rid='events', key='ev1', color='red', alpha=0.2)
+        node.plot_annotation_vspan(x_start=1045.0, x_end=1065.0, parent_rid='events', key='ev1', color='red', alpha=0.2)
+        self.assertEqual(len(node.annotation_artists), 3)
+
+        # 4. Clear all annotations under Matplotlib 3.10 (must NOT raise NotImplementedError / AttributeError!)
+        node.clear_annotation_artist()
+        self.assertEqual(len(node.annotation_artists), 0)
+
+        # Re-plot to confirm _clear_dynamic_artists() also works cleanly under Matplotlib 3.10
+        node.plot(
+            cft_pair=(times, cft),
+            channel_onsets=[],
+            network_triggers=[],
+            params={'trigon': 3.0, 'trigoff': 2.0, 'y_scale': 'log'},
+        )
+        self.assertEqual(len(node._dynamic_artists), 0)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

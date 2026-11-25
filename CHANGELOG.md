@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to **`psysmon_redpy`** (REDPy Repeating Earthquake Detector Package for pSysmon) will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [0.1.0] - 2026-11-25
+
+### Added
+- **Initial Release of `psysmon_redpy` External Package for pSysmon**:
+  - Non-invasive external pSysmon package at `/home/db/Software/psysmon/psysmon_redpy/`, auto-discovered alongside `psysmon_seismic` via `ext_pkg_dir` while keeping upstream `/home/db/Software/REDPy` (v1.2.0) 100% untouched.
+  - Collision-proof `redpy_*` / `plugins_redpy_*` module naming for `cecSubProcess.py` `sys.path` safety and strict lazy-import discipline protecting wxPython's `WXAgg` backend from REDPy's `matplotlib.use('agg')`.
+- **Zero-Disk In-Memory Waveform Adapter & Compatibility Layer (`redpy_adapter.py`)**:
+  - `PsysmonWaveformAdapter(Waveform)` serves waveform slices directly from pSysmon's in-memory `obspy.Stream` with zero temporary miniSEED disk staging, missing-station empty-trace padding, `''`/`'--'` location normalization, safe `__deepcopy__` for `Detector.expand()`, and `skip_redpy_filter` with fast strided integer decimation when `src_sr / samprate` is an exact integer.
+  - Scoped `redpy_runtime_context(fft_workers=...)` context manager providing NumPy 2.4 compatibility (`np.in1d = np.isin`), SciPy `irfft` 1D/2D `workers` routing, and automatic `plt.close('all')` cleanup.
+- **Interactive `TraceDisplay` Visual Optimization Plugin (`plugins_redpy_trigger.py`)**:
+  - `RedpyTriggerView(ViewPlugin)` and `RedpyTriggerViewNode(ViewNode)` with zero `redpy` imports and exact mathematical parity to REDPy v1.2.0 (STA/LTA, `coincidence_trigger`, gap check, waveform/spectral kurtosis, MAD outlier ratio, and `np.abs(np.real(rfft))` Frequency Index).
+  - Live per-channel characteristic function plotting (min-max decimated for >100k samples), `trigon`/`trigoff` lines, color-coded network coincidence & Junk/Teleseism QC markers, optional `winlen` correlation-window shading, camelCase `plotStation` support, Matplotlib 3.10-safe annotation clearing, and JSON preset export (`Save Trigger Preset (.json)`).
+- **Repeating Earthquake Detection Looper Child Node (`redpy_detector.py`)**:
+  - `RedpyDetectorNode(LooperCollectionChildNode)` with 5 preference tabs (`Run`, `Trigger & Filter`, `Quality Control`, `Correlation`, `Outputs`).
+  - Dual-looper support for `TimeWindowLooper` (`backfill` and `bothfill` via SQL `EventCatalog` or CSV) and `EventLooper` (`catfill` with optional `force_trigger`), with parent-aware `pre_stream_length`/`post_stream_length` buffers, chunked-mode guard, and `window_overlap` / out-of-order `resume_existing` warnings.
+  - Optional `base_config_file` REDPy `settings.cfg` template support with strict 5-level merge precedence, concise per-window progress logging, optional `checkpoint_outputs_every_n_windows` mid-run refreshes, `ResultBag` `TableResult` CSV publishing, and opt-in bulk SQL `EventCatalog` export.
+- **Post-Processing Outputs & Reports Node (`redpy_output.py`)**:
+  - `RedpyOutputNode(CollectionNode)` with 5 tabs (`Data Source`, `Standard Outputs`, `Detailed Reports`, `PDF & Junk`, `Meta & Exports`) for force re-plotting, timeline overrides, OPTICS-ordered family reports with `.npy` correlation matrices, vector PDF overview/family plots, junk waveform inspection, `meta.html`, `ResultBag` CSVs, and SQL `EventCatalog` export.
+- **Catalog Curation & Comparison Node (`redpy_manage.py`)**:
+  - `RedpyCatalogManageNode(CollectionNode)` with 4 tabs (`Data Source`, `Pruning & Maintenance`, `Catalog & Locate`, `Post-Action`) supporting explicit family removal (with `dtable` option), small/old family pruning (`listonly=True` safe dry-run default), junk clearing, HDF5 `Detector.expand()` table extension, external CSV / pSysmon SQL `EventCatalog` comparison (`matches.csv`), distant family detection, and median family location export.
+- **Shared Utilities & Dedicated SQL `EventCatalog` Isolation (`redpy_utils.py`)**:
+  - Deterministic SCNL & `(lat, lon)` extraction with virtual array centroid calculation for upstream `ArrayStackingNode` beams.
+  - Opt-in bulk SQL `EventCatalog` export (`bulk_insert=True`) into dedicated `redpy_<groupname>` catalogs inside pSysmon's existing `event_catalog`/`event` tables with `author_uri='redpy'` overwrite guard, `duration >= 1.01 s`, rich `description`, and zero-padded `fam_00001` tags.
+- **Documentation & Automated Verification**:
+  - Comprehensive user and architecture guide in `REDPy_psysmon_guide.md` (`docEntryPoint`), project handoff checkpoint in `HANDOFF.md`, and 15-test automated verification suite in `tests/test_integration.py`.
