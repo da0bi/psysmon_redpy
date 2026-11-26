@@ -15,12 +15,12 @@ optimization plugin for:
 '''
 
 name = "REDPy Repeating Earthquakes"
-version = "0.1.0"
+version = "0.2.0"
 author = "Daniel Binder"
 minPsysmonVersion = "0.0.1"
 description = (
     "Automated repeating earthquake detection, cross-correlation clustering, "
-    "visual trigger tuning, and reporting with REDPy."
+    "visual trigger tuning, family waveform stacking, and reporting with REDPy."
 )
 website = "https://code.usgs.gov/vsc/REDPy"
 docEntryPoint = "REDPy_psysmon_guide.md"
@@ -29,6 +29,7 @@ collection_node_modules = [
     'redpy_detector',
     'redpy_output',
     'redpy_manage',
+    'redpy_family_stack',
 ]
 
 plugin_modules = [

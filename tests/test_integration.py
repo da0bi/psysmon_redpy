@@ -279,12 +279,17 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
                 self.assertIn('SeisMIC Interferometry', pkg_mgr.packages)
 
             redpy_pkg = pkg_mgr.packages['REDPy Repeating Earthquakes']
-            self.assertEqual(redpy_pkg.version, '0.1.0')
+            self.assertEqual(redpy_pkg.version, '0.2.0')
 
             node_names = {cls.__name__ for cls in redpy_pkg.collectionNodeTemplates.values()}
             self.assertEqual(
                 node_names,
-                {'RedpyDetectorNode', 'RedpyOutputNode', 'RedpyCatalogManageNode'},
+                {
+                    'RedpyDetectorNode',
+                    'RedpyOutputNode',
+                    'RedpyCatalogManageNode',
+                    'RedpyFamilyStackNode',
+                },
             )
 
             import psysmon
@@ -1298,6 +1303,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
     def test_14_node_pickling_and_json_roundtrip(self):
         import psysmon.core.json_util as json_util
         from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_family_stack import RedpyFamilyStackNode
         from psysmon_redpy.redpy_manage import RedpyCatalogManageNode
         from psysmon_redpy.redpy_output import RedpyOutputNode
 
@@ -1310,15 +1316,26 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
         out_node = RedpyOutputNode()
         out_node.pref_manager.set_value('report_families', '0,2-5')
         out_node.pref_manager.set_value('create_pdf_overview', True)
+        out_node.pref_manager.set_value('export_family_stacks', True)
+        out_node.pref_manager.set_value('export_aligned_stream', True)
+        out_node.pref_manager.set_value('aligned_stream_format', 'both')
 
         mgt_node = RedpyCatalogManageNode()
         mgt_node.pref_manager.set_value('minmembers', 12)
         mgt_node.pref_manager.set_value('listonly', True)
 
+        stk_node = RedpyFamilyStackNode()
+        stk_node.pref_manager.set_value('family_filter', '0,2-4')
+        stk_node.pref_manager.set_value('align_mode', 'per_station_3c')
+        stk_node.pref_manager.set_value('align_fmin', 1.5)
+        stk_node.pref_manager.set_value('align_fmax', 9.5)
+        stk_node.pref_manager.set_value('export_aligned_stream', True)
+
         for node, checks in (
             (det_node, [('groupname', 'roundtrip_grp'), ('cmin', 0.82), ('base_config_file', '/tmp/custom.cfg'), ('checkpoint_outputs_every_n_windows', 7)]),
-            (out_node, [('report_families', '0,2-5'), ('create_pdf_overview', True)]),
+            (out_node, [('report_families', '0,2-5'), ('create_pdf_overview', True), ('export_family_stacks', True), ('export_aligned_stream', True), ('aligned_stream_format', 'both')]),
             (mgt_node, [('minmembers', 12), ('listonly', True)]),
+            (stk_node, [('family_filter', '0,2-4'), ('align_mode', 'per_station_3c'), ('align_fmin', 1.5), ('align_fmax', 9.5), ('export_aligned_stream', True)]),
         ):
             # 1. Pickle round-trip (used by cecSubProcess.py)
             unpickled = pickle.loads(pickle.dumps(node))
@@ -1421,6 +1438,535 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
             params={'trigon': 3.0, 'trigoff': 2.0, 'y_scale': 'log'},
         )
         self.assertEqual(len(node._dynamic_artists), 0)
+
+    # ------------------------------------------------------------------
+    # Test 16: Stacking Math, Sub-Sample Alignment, QC Metrics & Dead Traces
+    # ------------------------------------------------------------------
+    def test_16_stack_math_subsample_alignment_and_dead_traces(self):
+        from psysmon_redpy.redpy_stack import (
+            compute_channel_stack,
+            compute_stack_qc_metrics,
+            estimate_subsample_lag,
+            is_trace_valid,
+            shift_and_crop_buffered,
+        )
+
+        sr = 100.0
+        n_buf = 1200  # 12 s
+        t = np.arange(n_buf, dtype=np.float64) / sr
+
+        def _analytic_pulse(t_arr, t_center):
+            dt = t_arr - t_center
+            return np.exp(-0.5 * (dt / 0.12) ** 2) * np.cos(2.0 * np.pi * 4.5 * dt)
+
+        # True shift = +12.35 samples (+0.1235 s): sig arrives later than ref
+        true_shift_s = 0.1235
+        ref_buf = _analytic_pulse(t, 5.0)
+        sig_buf = _analytic_pulse(t, 5.0 + true_shift_s)
+
+        crop_start = 100  # 1.0 s buffer
+        n_out = 1000      # 10.0 s output
+        lag_est, cc_est = estimate_subsample_lag(
+            ref_buf[crop_start : crop_start + n_out],
+            sig_buf[crop_start : crop_start + n_out],
+            sr=sr,
+            max_shift_s=0.5,
+        )
+        # Sub-sample accuracy well within 0.05 samples (0.0005 s)
+        self.assertAlmostEqual(lag_est, true_shift_s, delta=0.0005)
+        self.assertGreater(cc_est, 0.99)
+
+        # Shift back with zero wrap-around and confirm near-exact sub-sample recovery
+        aligned = shift_and_crop_buffered(
+            sig_buf, shift_samples=lag_est * sr, crop_start=crop_start, n_out=n_out
+        )
+        ref_crop = ref_buf[crop_start : crop_start + n_out]
+        post_cc = float(np.dot(aligned, ref_crop) / (np.linalg.norm(aligned) * np.linalg.norm(ref_crop)))
+        self.assertGreater(post_cc, 0.9999)
+        rms_err = float(np.sqrt(np.mean((aligned - ref_crop) ** 2)))
+        self.assertLess(rms_err, 5e-3)
+
+        # Verify mean, median, PWS, normalize_stack_output, QC metrics & dead-trace exclusion
+        rng = np.random.default_rng(1616)
+        n_clean = 16
+        mat_clean = np.zeros((n_clean, n_out), dtype=np.float64)
+        for i in range(n_clean):
+            mat_clean[i] = ref_crop * 10.0 + rng.normal(0.0, 1.5, size=n_out)
+
+        # Append 4 all-zero dead traces
+        mat_with_dead = np.vstack([mat_clean, np.zeros((4, n_out), dtype=np.float64)])
+        valid_mask = np.array([is_trace_valid(row) for row in mat_with_dead], dtype=bool)
+        self.assertEqual(int(np.sum(valid_mask)), n_clean)
+
+        mean_clean, std_clean, nv_clean = compute_channel_stack(
+            mat_clean, np.ones(n_clean, dtype=bool), operator='mean'
+        )
+        mean_dead, std_dead, nv_dead = compute_channel_stack(
+            mat_with_dead, valid_mask, operator='mean'
+        )
+        self.assertEqual(nv_clean, n_clean)
+        self.assertEqual(nv_dead, n_clean)
+        np.testing.assert_allclose(mean_clean, mean_dead, atol=1e-12)
+        np.testing.assert_allclose(std_clean, std_dead, atol=1e-12)
+
+        # Median & PWS operators + normalize_stack_output
+        med_stk, med_mad, _ = compute_channel_stack(
+            mat_clean, np.ones(n_clean, dtype=bool), operator='median'
+        )
+        pws_stk, _, _ = compute_channel_stack(
+            mat_clean, np.ones(n_clean, dtype=bool), operator='pws', pws_power=2.0
+        )
+        unit_stk, _, _ = compute_channel_stack(
+            mat_clean, np.ones(n_clean, dtype=bool), operator='mean', normalize_output=True
+        )
+        self.assertAlmostEqual(float(np.max(np.abs(unit_stk))), 1.0, places=6)
+        # PWS suppresses pre-event incoherent noise strongly compared to linear mean
+        self.assertLess(float(np.std(pws_stk[:250])), float(np.std(mean_clean[:250])))
+        self.assertGreater(float(np.mean(med_mad)), 0.0)
+
+        # Automatic QC metrics: exact analytical CC ~ 0.59 for 0.12s pulse in 10s noise,
+        # and snr_gain > 2.0 (ideal ~ sqrt(16)=4)
+        qc = compute_stack_qc_metrics(
+            mat_clean, mean_clean, np.ones(n_clean, dtype=bool), pre_smp=300
+        )
+        self.assertGreater(qc['mean_cc_to_stack'], 0.50)
+        self.assertGreater(qc['snr_gain'], 2.0)
+
+    # ------------------------------------------------------------------
+    # Test 17: Option 1 — RedpyOutputNode HDF5 Family Stacks & Aligned Stream
+    # ------------------------------------------------------------------
+    def test_17_output_node_hdf5_family_stack_and_aligned_stream(self):
+        import csv
+        import matplotlib.pyplot as plt
+        from obspy import read as obspy_read
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_output import RedpyOutputNode
+        from psysmon_redpy.redpy_stack import COMMON_REF_EPOCH
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stations = ('STA1', 'STA2', 'STA3')
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            channels = _make_mock_channels(stations)
+
+            # Build 4 repeating events with distinct amplitudes (1x, 2.5x, 0.6x, 1.8x)
+            t0 = UTCDateTime('2025-11-01T00:00:00')
+            t1 = t0 + 600.0
+            st = _build_synthetic_stream(
+                t0 - 30.0, duration=660.0, stations=stations, noise_std=1.2, seed=171
+            )
+            w1 = _make_local_wavelet(sr=100.0, amp=400.0)
+            for off, scale in ((100.0, 1.0), (220.0, 2.5), (340.0, 0.6), (460.0, 1.8)):
+                for s_idx, tr in enumerate(st):
+                    idx = int(round((off + 0.05 * s_idx) * 100.0))
+                    tr.data[idx : idx + len(w1)] += w1 * scale
+
+            det_node = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                det_node, groupname='stk_h5', generate_outputs=False, export_result_bag=False
+            )
+            det_node.initialize()
+            det_node.execute(stream=st, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+            det_node.cleanup()
+
+            plt.close('all')
+
+            # Pass 1: Combined Stack + Aligned Stream (both .mseed & .pkl), station filter STA1,STA2
+            out_node = RedpyOutputNode(project=project)
+            out_node.pref_manager.set_value('redpy_dir', tmpdir)
+            out_node.pref_manager.set_value('run_force_plot', False)
+            out_node.pref_manager.set_value('export_family_stacks', True)
+            out_node.pref_manager.set_value('stack_families', 'all')
+            out_node.pref_manager.set_value('stack_stations', 'STA1, STA2')
+            out_node.pref_manager.set_value('stack_align_mode', 'network_sync')
+            out_node.pref_manager.set_value('stack_operator', 'mean')
+            out_node.pref_manager.set_value('stack_normalization', 'window_amp')
+            out_node.pref_manager.set_value('stack_write_mseed', True)
+            out_node.pref_manager.set_value('stack_write_npz', True)
+            out_node.pref_manager.set_value('stack_write_csv', True)
+            out_node.pref_manager.set_value('stack_plot_figure', True)
+            out_node.pref_manager.set_value('export_aligned_stream', True)
+            out_node.pref_manager.set_value('aligned_stream_format', 'both')
+            out_node.pref_manager.set_value('aligned_stream_time_mode', 'true_utc')
+            out_node.pref_manager.set_value('aligned_stream_apply_norm', False)
+            out_node.pref_manager.set_value('aligned_stream_per_station', False)
+            out_node.pref_manager.set_value('export_result_bag', True)
+            out_node.execute()
+
+            stacks_dir = os.path.join(tmpdir, 'redpy', 'runs', 'stk_h5', 'stacks')
+            mseed_stack = os.path.join(stacks_dir, 'fam00000_stack.mseed')
+            npz_stack = os.path.join(stacks_dir, 'fam00000_stack.npz')
+            csv_stack = os.path.join(stacks_dir, 'fam00000_stack.csv')
+            png_stack = os.path.join(stacks_dir, 'fam00000_stack.png')
+            al_mseed = os.path.join(stacks_dir, 'fam00000_aligned_events.mseed')
+            al_pkl = os.path.join(stacks_dir, 'fam00000_aligned_events.pkl')
+            al_meta = os.path.join(stacks_dir, 'fam00000_aligned_events_meta.csv')
+
+            for fpath in (mseed_stack, npz_stack, csv_stack, png_stack, al_mseed, al_pkl, al_meta):
+                self.assertTrue(os.path.isfile(fpath), f"Missing expected stack output: {fpath}")
+
+            # Verify stacked MiniSEED (2 filtered stations, FLOAT64)
+            st_stk = obspy_read(mseed_stack)
+            self.assertEqual(len(st_stk), 2)
+            self.assertEqual({tr.stats.station for tr in st_stk}, {'STA1', 'STA2'})
+            self.assertEqual(st_stk[0].data.dtype, np.float64)
+
+            # Verify NPZ QC metrics & arrays
+            npz = np.load(npz_stack, allow_pickle=False)
+            self.assertEqual(npz['stack'].shape[0], 2)
+            self.assertEqual(npz['spread'].shape, npz['stack'].shape)
+            self.assertTrue(np.all(npz['mean_cc_to_stack'] > 0.85))
+            self.assertIn('snr_gain', npz.files)
+
+            # Verify aligned event ObsPy Stream (.mseed & .pkl) preserves true relative amplitudes
+            st_al_ms = obspy_read(al_mseed)
+            st_al_pk = obspy_read(al_pkl)
+            self.assertEqual(len(st_al_ms), len(st_al_pk))
+            self.assertGreaterEqual(len(st_al_ms), 6)  # >= 3 events x 2 stations
+            sta1_traces = st_al_ms.select(station='STA1')
+            peaks = [float(np.max(np.abs(tr.data))) for tr in sta1_traces]
+            self.assertGreater(max(peaks) / min(peaks), 2.5)  # true relative amps preserved!
+            self.assertEqual(len({tr.stats.npts for tr in st_al_ms}), 1)
+            self.assertIn('fam_key', st_al_pk[0].stats.redpy)
+            self.assertIn('lag_s', st_al_pk[0].stats.redpy)
+            self.assertIn('cc_to_ref', st_al_pk[0].stats.redpy)
+
+            # Verify companion meta CSV row count matches trace count
+            with open(al_meta, 'r', encoding='utf-8') as fp:
+                rows = list(csv.DictReader(fp))
+            self.assertEqual(len(rows), len(st_al_ms))
+
+            # Verify zero leaked pyplot figures (FigureCanvasAgg used strictly)
+            self.assertEqual(len(plt.get_fignums()), 0)
+
+            # Pass 2: Aligned-stream-only mode + common_reference + per_station_files + apply_norm
+            out_dir2 = os.path.join(tmpdir, 'aligned_only')
+            out_node2 = RedpyOutputNode(project=project)
+            out_node2.pref_manager.set_value('redpy_dir', tmpdir)
+            out_node2.pref_manager.set_value('run_force_plot', False)
+            out_node2.pref_manager.set_value('export_result_bag', False)
+            out_node2.pref_manager.set_value('export_family_stacks', True)
+            out_node2.pref_manager.set_value('stack_families', '0')
+            out_node2.pref_manager.set_value('stack_stations', 'STA1')
+            out_node2.pref_manager.set_value('stack_write_mseed', False)
+            out_node2.pref_manager.set_value('stack_write_npz', False)
+            out_node2.pref_manager.set_value('stack_write_csv', False)
+            out_node2.pref_manager.set_value('stack_plot_figure', False)
+            out_node2.pref_manager.set_value('stack_output_dir', out_dir2)
+            out_node2.pref_manager.set_value('export_aligned_stream', True)
+            out_node2.pref_manager.set_value('aligned_stream_format', 'mseed')
+            out_node2.pref_manager.set_value('aligned_stream_time_mode', 'common_reference')
+            out_node2.pref_manager.set_value('aligned_stream_apply_norm', True)
+            out_node2.pref_manager.set_value('aligned_stream_per_station', True)
+            out_node2.execute()
+
+            self.assertFalse(os.path.isfile(os.path.join(out_dir2, 'fam00000_stack.mseed')))
+            per_sta_file = os.path.join(out_dir2, 'fam00000_XX.STA1.00.EHZ_aligned.mseed')
+            self.assertTrue(os.path.isfile(per_sta_file))
+            st_common = obspy_read(per_sta_file)
+            self.assertGreaterEqual(len(st_common), 3)
+            # All traces share identical common_reference starttime
+            self.assertEqual(len({tr.stats.starttime.isoformat() for tr in st_common}), 1)
+            self.assertAlmostEqual(
+                abs(st_common[0].stats.starttime - (COMMON_REF_EPOCH - 1.28)), 0.0, delta=0.01
+            )
+
+    # ------------------------------------------------------------------
+    # Test 18: Option 2 — 3C EventLooper Stacking, Bandpass-Only Alignment & Multi-Rate
+    # ------------------------------------------------------------------
+    def test_18_event_looper_3c_family_stack_and_bandpass_align(self):
+        from obspy import read as obspy_read
+        from scipy.signal import butter, sosfiltfilt
+        from psysmon_redpy.redpy_family_stack import RedpyFamilyStackNode
+
+        rng = np.random.default_rng(1818)
+
+        def _make_3c_event_stream(ev_t0, jitter_s, fam_polarity=1.0):
+            ''' Build raw broadband 3C stream (STA1 @ 100 Hz HHZ/HHN/HHE + STA2 @ 200 Hz HHZ)
+            with strong 0.25 Hz microseismic drift (amp=4000), P at t=jitter_s on Z,
+            and S at exact t=jitter_s + 1.20 s on N/E.
+            '''
+            st_ev = Stream()
+            dur = 26.0
+            t_start = ev_t0 - 8.0
+
+            # STA1 3C @ 100 Hz
+            sr1 = 100.0
+            n1 = int(round(dur * sr1))
+            t1 = np.arange(n1, dtype=np.float64) / sr1 - 8.0  # relative to ev_t0
+            drift_phase = float(rng.uniform(0.0, 2.0 * np.pi))
+            microseism = 4000.0 * np.sin(2.0 * np.pi * 0.25 * t1 + drift_phase)
+
+            p_t = t1 - jitter_s
+            p_wave = fam_polarity * 600.0 * np.exp(-0.5 * (p_t / 0.10) ** 2) * np.cos(2.0 * np.pi * 5.0 * p_t)
+            s_t = t1 - (jitter_s + 1.20)
+            s_wave = fam_polarity * 750.0 * np.exp(-0.5 * (s_t / 0.14) ** 2) * np.cos(2.0 * np.pi * 3.5 * s_t)
+
+            for cha, sig in (
+                ('HHZ', microseism + p_wave + rng.normal(0.0, 15.0, n1)),
+                ('HHN', microseism + s_wave + rng.normal(0.0, 15.0, n1)),
+                ('HHE', microseism - 0.8 * s_wave + rng.normal(0.0, 15.0, n1)),
+            ):
+                st_ev.append(Trace(
+                    data=sig.astype(np.float64),
+                    header={
+                        'network': 'XX', 'station': 'STA1', 'location': '00',
+                        'channel': cha, 'starttime': t_start, 'sampling_rate': sr1,
+                    },
+                ))
+
+            # STA2 @ 200 Hz (heterogeneous sampling rate!)
+            sr2 = 200.0
+            n2 = int(round(dur * sr2))
+            t2 = np.arange(n2, dtype=np.float64) / sr2 - 8.0
+            p2 = t2 - (jitter_s + 0.10)
+            sig2 = (
+                3000.0 * np.sin(2.0 * np.pi * 0.25 * t2 + drift_phase + 0.4)
+                + fam_polarity * 550.0 * np.exp(-0.5 * (p2 / 0.10) ** 2) * np.cos(2.0 * np.pi * 5.0 * p2)
+                + rng.normal(0.0, 15.0, n2)
+            )
+            st_ev.append(Trace(
+                data=sig2.astype(np.float64),
+                header={
+                    'network': 'XX', 'station': 'STA2', 'location': '00',
+                    'channel': 'HHZ', 'starttime': t_start, 'sampling_rate': sr2,
+                },
+            ))
+            return st_ev
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            node = RedpyFamilyStackNode()
+            node.pref_manager.set_value('family_filter', 'all')
+            node.pref_manager.set_value('pre_event_sec', 3.0)
+            node.pref_manager.set_value('post_event_sec', 6.0)
+            node.pref_manager.set_value('edge_buffer_sec', 2.0)
+            node.pref_manager.set_value('align_mode', 'per_station_3c')
+            node.pref_manager.set_value('align_component', 'Z')
+            node.pref_manager.set_value('align_win_pre_sec', 1.0)
+            node.pref_manager.set_value('align_win_post_sec', 2.5)
+            node.pref_manager.set_value('max_shift_sec', 0.50)
+            # Critical: bandpass ONLY for lag estimation so 0.25 Hz microseism is rejected!
+            node.pref_manager.set_value('align_fmin', 1.5)
+            node.pref_manager.set_value('align_fmax', 9.0)
+            node.pref_manager.set_value('stack_operator', 'mean')
+            node.pref_manager.set_value('normalize_mode', 'none')
+            node.pref_manager.set_value('write_stack_mseed', True)
+            node.pref_manager.set_value('write_stack_npz', True)
+            node.pref_manager.set_value('write_stack_csv', True)
+            node.pref_manager.set_value('plot_stacks', True)
+            node.pref_manager.set_value('export_aligned_stream', True)
+            node.pref_manager.set_value('aligned_stream_format', 'both')
+            node.pref_manager.set_value('export_result_bag', True)
+
+            # Verify dynamic pre/post buffer sizing
+            self.assertAlmostEqual(node.pre_stream_length, 3.0 + 0.50 + 2.0, places=2)
+            self.assertAlmostEqual(node.post_stream_length, 6.0 + 0.50 + 2.0, places=2)
+
+            node.initialize()
+            base_t = UTCDateTime('2025-12-01T00:00:00')
+
+            # Feed 6 events of fam_00000 (event 0 is core with 0 jitter; others have ±0.18 s jitter)
+            jitters_0 = (0.0, 0.145, -0.162, 0.083, -0.114, 0.175)
+            for idx, jit in enumerate(jitters_0):
+                ev_t = base_t + idx * 120.0
+                ev_obj = SimpleNamespace(
+                    db_id=100 + idx,
+                    start_time=ev_t,
+                    end_time=ev_t + 2.0,
+                    tags=['redpy', 'fam_00000', 'core' if idx == 0 else 'repeater'],
+                    description=f'REDPy fam 0 ev {idx}',
+                )
+                node.execute(
+                    stream=_make_3c_event_stream(ev_t, jit, fam_polarity=1.0),
+                    event=ev_obj,
+                    output_dir=tmpdir,
+                )
+
+            # Feed 4 events of fam_00001
+            for idx, jit in enumerate((0.0, -0.09, 0.12, -0.05)):
+                ev_t = base_t + 1000.0 + idx * 120.0
+                ev_obj = SimpleNamespace(
+                    db_id=200 + idx,
+                    start_time=ev_t,
+                    end_time=ev_t + 2.0,
+                    tags=['redpy', 'fam_00001', 'core' if idx == 0 else 'repeater'],
+                    description=f'REDPy fam 1 ev {idx}',
+                )
+                node.execute(
+                    stream=_make_3c_event_stream(ev_t, jit, fam_polarity=-1.0),
+                    event=ev_obj,
+                    output_dir=tmpdir,
+                )
+
+            node.cleanup(origin_resource='/event_looper')
+
+            out_dir = os.path.join(tmpdir, 'redpy_stacks')
+            for prefix in ('fam00000', 'fam00001'):
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, f'{prefix}_stack.mseed')))
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, f'{prefix}_stack.npz')))
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, f'{prefix}_stack.png')))
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, f'{prefix}_aligned_events.mseed')))
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, f'{prefix}_aligned_events.pkl')))
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, f'{prefix}_aligned_events_meta.csv')))
+
+            # Verify heterogeneous sample rates + 3C synchronous S-P preservation on fam00000
+            st_stk = obspy_read(os.path.join(out_dir, 'fam00000_stack.mseed'))
+            self.assertEqual(len(st_stk), 4)  # STA1 (E, N, Z) + STA2 (Z)
+            tr_z = st_stk.select(station='STA1', channel='HHZ')[0]
+            tr_n = st_stk.select(station='STA1', channel='HHN')[0]
+            tr_2 = st_stk.select(station='STA2', channel='HHZ')[0]
+            self.assertAlmostEqual(tr_z.stats.sampling_rate, 100.0)
+            self.assertAlmostEqual(tr_2.stats.sampling_rate, 200.0)
+
+            # Confirm exported aligned stream STILL has raw 0.25 Hz microseism (unfiltered!)
+            st_al = obspy_read(os.path.join(out_dir, 'fam00000_aligned_events.pkl'))
+            raw_peak = float(np.max(np.abs(st_al.select(station='STA1', channel='HHZ')[0].data)))
+            self.assertGreater(raw_peak, 2500.0, "Exported broadband trace appears unexpectedly filtered!")
+
+            # High-pass the stacked Z & N strictly to measure recovered P and S peaks:
+            # S peak on HHN MUST remain at exact +1.20 s after P peak on HHZ!
+            sos = butter(4, [1.5 / 50.0, 9.0 / 50.0], btype='bandpass', output='sos')
+            z_hp = sosfiltfilt(sos, tr_z.data)
+            n_hp = sosfiltfilt(sos, tr_n.data)
+            t_p = float(np.argmax(np.abs(z_hp))) / 100.0 - 3.0
+            t_s = float(np.argmax(np.abs(n_hp))) / 100.0 - 3.0
+            self.assertAlmostEqual(t_p, 0.0, delta=0.03)
+            self.assertAlmostEqual(t_s - t_p, 1.20, delta=0.03)
+
+            # Confirm ResultBag TableResult saves cleanly
+            self.assertEqual(len(node.result_bag.results), 1)
+            res = node.result_bag.results[0]
+            res.base_output_dir = tmpdir
+            res.save()
+            self.assertTrue(os.path.isfile(os.path.join(res.output_dir, res.filename)))
+
+    # ------------------------------------------------------------------
+    # Test 19: EventLooper Stack Guards, Max Cap & Ungrouped Catalog
+    # ------------------------------------------------------------------
+    def test_19_event_looper_stack_guards_and_ungrouped_catalog(self):
+        from obspy import read as obspy_read
+        from psysmon_redpy.redpy_family_stack import RedpyFamilyStackNode
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Placement under TimeWindowLooper (event=None) must abort cleanly
+            node_guard = RedpyFamilyStackNode()
+            handler = _ListLogHandler()
+            node_guard.logger.addHandler(handler)
+            try:
+                node_guard.initialize()
+                t0 = UTCDateTime('2025-12-05T00:00:00')
+                st = _build_synthetic_stream(t0, duration=60.0, stations=('STA1',), seed=191)
+                node_guard.execute(stream=st, event=None, output_dir=tmpdir)
+                self.assertTrue(node_guard._wrong_looper_aborted)
+                node_guard.cleanup()
+                self.assertIn('eventlooper', '\n'.join(handler.messages).lower())
+            finally:
+                node_guard.logger.removeHandler(handler)
+
+            # 2. 0-event cleanup no-ops safely
+            node_empty = RedpyFamilyStackNode()
+            node_empty.initialize()
+            node_empty.cleanup()
+
+            # 3. Ungrouped non-REDPy catalog + max_events_per_family=2 cap
+            node_ung = RedpyFamilyStackNode()
+            node_ung.pref_manager.set_value('pre_event_sec', 2.0)
+            node_ung.pref_manager.set_value('post_event_sec', 4.0)
+            node_ung.pref_manager.set_value('align_mode', 'none')
+            node_ung.pref_manager.set_value('max_events_per_family', 2)
+            node_ung.pref_manager.set_value('plot_stacks', False)
+            node_ung.pref_manager.set_value('export_aligned_stream', True)
+            node_ung.initialize()
+
+            t0 = UTCDateTime('2025-12-06T00:00:00')
+            for idx in range(5):
+                ev_t = t0 + idx * 60.0
+                st_ev = _build_synthetic_stream(
+                    ev_t - 5.0, duration=15.0, stations=('STA1',), family1_offsets=(5.0,), seed=192 + idx
+                )
+                ev_obj = SimpleNamespace(
+                    db_id=idx + 1,
+                    start_time=ev_t,
+                    end_time=ev_t + 2.0,
+                    tags=['manual_pick'],  # no fam_NNNNN tag!
+                    description='Manual event',
+                )
+                node_ung.execute(stream=st_ev, event=ev_obj, output_dir=tmpdir)
+            node_ung.cleanup()
+
+            out_dir = os.path.join(tmpdir, 'redpy_stacks')
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, 'all_events_stack.mseed')))
+            st_al = obspy_read(os.path.join(out_dir, 'all_events_aligned_events.mseed'))
+            # Capped at max_events_per_family=2
+            self.assertEqual(len(st_al), 2)
+
+    # ------------------------------------------------------------------
+    # Test 20: Single-Station (nsta == 1) HDF5 Family Stack
+    # ------------------------------------------------------------------
+    def test_20_single_station_hdf5_stack(self):
+        from obspy import read as obspy_read
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_output import RedpyOutputNode
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stations = ('STA1',)
+            project = _make_mock_project([('STA1', '00', 47.1, 11.1)], data_dir=tmpdir)
+            channels = _make_mock_channels(stations)
+
+            det_node = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                det_node,
+                groupname='single_sta',
+                nstac=1,
+                ncor=1,
+                teleok=1,
+                generate_outputs=False,
+                export_result_bag=False,
+            )
+            t0 = UTCDateTime('2025-12-10T00:00:00')
+            t1 = t0 + 600.0
+            st = _build_synthetic_stream(
+                t0 - 30.0,
+                duration=660.0,
+                stations=stations,
+                family1_offsets=(120.0, 260.0, 420.0),
+                seed=201,
+            )
+            det_node.initialize()
+            det_node.execute(stream=st, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+            det_node.cleanup()
+
+            out_node = RedpyOutputNode(project=project)
+            out_node.pref_manager.set_value('redpy_dir', tmpdir)
+            out_node.pref_manager.set_value('run_force_plot', False)
+            out_node.pref_manager.set_value('export_family_stacks', True)
+            out_node.pref_manager.set_value('stack_families', 'all')
+            out_node.pref_manager.set_value('export_aligned_stream', True)
+            out_node.pref_manager.set_value('stack_plot_figure', True)
+            out_node.execute()
+
+            stacks_dir = os.path.join(tmpdir, 'redpy', 'runs', 'single_sta', 'stacks')
+            st_stk = obspy_read(os.path.join(stacks_dir, 'fam00000_stack.mseed'))
+            st_al = obspy_read(os.path.join(stacks_dir, 'fam00000_aligned_events.mseed'))
+            self.assertEqual(len(st_stk), 1)
+            self.assertGreaterEqual(len(st_al), 2)
+            self.assertTrue(os.path.isfile(os.path.join(stacks_dir, 'fam00000_stack.png')))
+
+    # ------------------------------------------------------------------
+    # Test 21: Upstream /home/db/Software/REDPy Remains 100% Untouched
+    # ------------------------------------------------------------------
+    def test_21_upstream_redpy_untouched(self):
+        import subprocess
+
+        res = subprocess.run(
+            ['git', '-C', '/home/db/Software/REDPy', 'status', '--short'],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(res.stdout.strip(), '', f"Upstream REDPy modified: {res.stdout}")
 
 
 if __name__ == '__main__':

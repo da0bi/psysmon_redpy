@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.0] - 2026-11-26
+
+### Added
+- **Shared Family Stacking, Sub-Sample Alignment & ObsPy Stream Engine (`redpy_stack.py`)**:
+  - Pure NumPy / SciPy / ObsPy module (zero top-level `redpy` imports, zero `matplotlib.pyplot` calls) powering both HDF5 and `EventLooper` family stacking workflows.
+  - Zero-wrap-around sub-sample alignment splitting shifts into an exact integer time-domain slice from the buffered margin plus a `|frac| <= 0.5` zero-padded Fourier linear-phase shift (`< 0.01`-sample accuracy), supporting heterogeneous multi-rate networks (`sr_by_ch` with lags in seconds), `none`, `network_sync`, `per_station_3c` (grouped by `(net, sta, loc)`), `per_channel`, and optional two-pass stack refinement.
+  - Stacking operators (`mean` + `std`, `median` + `1.4826 * MAD`, and Schimmel & Paulssen 1997 `pws` Phase-Weighted Stack), decoupled normalization (`normalize_mode` pre-stack weighting, `normalize_stack_output` post-stack unit-peak rescaling, and `aligned_stream_apply_norm` keeping aligned event gathers true-amplitude by default), automatic dead/zero-padded trace exclusion, and automatic QC metrics (`mean_cc_to_stack`, `snr_gain`).
+  - Independent lossless exporters for stacked waveforms (`famNNNNN_stack.mseed` [`FLOAT64`], `.npz`, `.csv`), aligned individual-event `obspy.Stream` gathers (`famNNNNN_aligned_events.mseed` [`FLOAT64`] / `.pkl` with `tr.stats.redpy`, `true_utc` or `common_reference` timestamps, optional per-station file splitting, and companion `_meta.csv`), headless `FigureCanvasAgg` diagnostic stack plots, and `ResultBag` `redpy_family_stacks` CSV summaries.
+- **Option 1 — HDF5 Family Stacks Tab in `RedpyOutputNode` (`redpy_output.py`)**:
+  - Added Tab 6 (`Family Stacks`) computing mean/median/PWS stacks and aligned individual-event `obspy.Stream` gathers directly from REDPy's `<groupname>.h5` (`rtable`) with zero continuous-archive disk reads, supporting both `nsta == 1` and `nsta > 1` runs, family selection (`all` / ranges), and optional station filtering.
+- **Option 2 — Full-Bandwidth / 3C `RedpyFamilyStackNode` (`redpy_family_stack.py`)**:
+  - New `LooperCollectionChildNode` (`REDPy Family Stacker`) running under pSysmon's `EventLooper` (optionally downstream of `ProcessingStackLooperChild`) to stack raw, custom-filtered, or full 3-component (`E`, `N`, `Z`) waveforms directly from pSysmon `WaveClients`.
+  - Automatically groups SQL `EventCatalog` events by `fam_NNNNN` tags (or `all_events` for non-REDPy catalogs), defaults to synchronous `per_station_3c` alignment, and includes optional bandpass-only-for-alignment (`align_fmin`, `align_fmax`) so fine lags can be estimated on a temporary filtered copy while exported broadband 3C waveforms remain untouched.
+- **Documentation & Expanded Verification**:
+  - Updated `REDPy_psysmon_guide.md` with Tab 6 of `RedpyOutputNode`, Section 2.5 (`RedpyFamilyStackNode`), and Workflow 5 (including Python/ObsPy analysis snippets).
+  - Expanded automated integration test suite in `tests/test_integration.py` from 15 to 21 tests covering sub-sample shift accuracy, dead-trace exclusion, HDF5 & 3C `EventLooper` stacking, bandpass-only-for-alignment, aligned `obspy.Stream` `.mseed`/`.pkl` export, single-station stacking, and looper guards.
+
+---
+
 ## [0.1.0] - 2026-11-25
 
 ### Added

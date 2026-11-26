@@ -24,6 +24,12 @@ from psysmon.core.preferences_manager import (
 )
 
 from psysmon_redpy.redpy_adapter import redpy_runtime_context
+from psysmon_redpy.redpy_stack import (
+    compute_family_stack,
+    export_family_stack_products,
+    extract_family_waveforms_from_detector,
+    publish_stack_summary_result,
+)
 from psysmon_redpy.redpy_utils import (
     export_to_psysmon_event_catalog,
     publish_redpy_results,
@@ -268,6 +274,184 @@ class RedpyOutputNode(package_nodes.CollectionNode):
         ))
         psy_group.add_item(CheckBoxPrefItem(name='include_orphans_in_catalog', label='also export current orphans', value=False))
 
+        # === TAB 6: Family Stacks ===
+        stk_page = self.pref_manager.add_page('Family Stacks')
+
+        sel_group = stk_page.add_group('Selection & Alignment (from HDF5)')
+        sel_group.add_item(CheckBoxPrefItem(
+            name='export_family_stacks',
+            label='compute family stacks / aligned streams from HDF5',
+            value=False,
+            tool_tip=(
+                'Extracts stored aligned member waveforms directly from <groupname>.h5 (rtable)\n'
+                'for both nsta == 1 and nsta > 1 without re-reading continuous archives.'
+            ),
+        ))
+        sel_group.add_item(TextEditPrefItem(
+            name='stack_families',
+            label='family numbers (all or e.g. 0,2,5-8)',
+            value='all',
+            tool_tip='Comma-separated family IDs, ranges (0-5), or "all".',
+        ))
+        sel_group.add_item(TextEditPrefItem(
+            name='stack_stations',
+            label='stations filter (blank=all, e.g. AP231,AP232)',
+            value='',
+            tool_tip='Optional comma/space-separated station codes or globs.',
+        ))
+        sel_group.add_item(FloatSpinPrefItem(
+            name='stack_pre_sec',
+            label='pre-onset [s] (0=REDPy 0.5*winlen/fs)',
+            value=0.0,
+            limit=(0.0, 600.0),
+            increment=0.5,
+            digits=2,
+        ))
+        sel_group.add_item(FloatSpinPrefItem(
+            name='stack_post_sec',
+            label='post-onset [s] (0=REDPy 1.5*winlen/fs)',
+            value=0.0,
+            limit=(0.0, 600.0),
+            increment=0.5,
+            digits=2,
+        ))
+        sel_group.add_item(SingleChoicePrefItem(
+            name='stack_align_mode',
+            label='fine alignment refinement',
+            value='none',
+            limit=('none', 'network_sync', 'per_channel'),
+            tool_tip=(
+                'none: Use REDPy stored integer-sample windowStart alignment.\n'
+                'network_sync: Sub-sample Fourier lag refinement synchronous across stations.\n'
+                'per_channel: Independent sub-sample refinement per station.'
+            ),
+        ))
+        sel_group.add_item(FloatSpinPrefItem(
+            name='stack_max_shift_sec',
+            label='max refinement shift [s]',
+            value=0.20,
+            limit=(0.01, 5.0),
+            increment=0.05,
+            digits=2,
+        ))
+        sel_group.add_item(FloatSpinPrefItem(
+            name='stack_min_cc',
+            label='min CC to include in stack (0=all)',
+            value=0.0,
+            limit=(0.0, 1.0),
+            increment=0.05,
+            digits=2,
+        ))
+        sel_group.add_item(CheckBoxPrefItem(
+            name='stack_two_pass',
+            label='two-pass alignment (re-align to interim stack)',
+            value=False,
+        ))
+
+        out_group = stk_page.add_group('Stacked Waveform Output')
+        out_group.add_item(SingleChoicePrefItem(
+            name='stack_operator',
+            label='stack operator',
+            value='mean',
+            limit=('mean', 'median', 'pws'),
+            tool_tip='mean (+std), median (+MAD), or pws (Phase-Weighted Stack).',
+        ))
+        out_group.add_item(FloatSpinPrefItem(
+            name='stack_pws_power',
+            label='PWS coherence power (nu)',
+            value=2.0,
+            limit=(0.5, 6.0),
+            increment=0.5,
+            digits=1,
+        ))
+        out_group.add_item(SingleChoicePrefItem(
+            name='stack_normalization',
+            label='pre-stack event normalization',
+            value='window_amp',
+            limit=('window_amp', 'none', 'rms', 'peak'),
+            tool_tip=(
+                'window_amp: Equal-weight per event using REDPy windowAmp (recommended).\n'
+                'none: True physical/count amplitude average.\n'
+                'rms / peak: Normalize each event by RMS or full-snippet peak.'
+            ),
+        ))
+        out_group.add_item(CheckBoxPrefItem(
+            name='stack_normalize_output',
+            label='rescale final stacked trace to unit peak (1.0)',
+            value=False,
+        ))
+        out_group.add_item(CheckBoxPrefItem(
+            name='stack_write_mseed',
+            label='export stacked MiniSEED (.mseed, FLOAT64)',
+            value=True,
+        ))
+        out_group.add_item(CheckBoxPrefItem(
+            name='stack_write_npz',
+            label='export stacked NumPy archive (.npz with spread & QC)',
+            value=True,
+        ))
+        out_group.add_item(CheckBoxPrefItem(
+            name='stack_write_csv',
+            label='export stacked CSV table (.csv)',
+            value=False,
+        ))
+        out_group.add_item(CheckBoxPrefItem(
+            name='stack_plot_figure',
+            label='render headless stack diagnostic plot',
+            value=True,
+        ))
+        out_group.add_item(SingleChoicePrefItem(
+            name='stack_plot_format',
+            label='plot image format',
+            value='png',
+            limit=('png', 'pdf'),
+        ))
+        out_group.add_item(DirBrowsePrefItem(
+            name='stack_output_dir',
+            label='custom stacks directory (blank=<run>/stacks)',
+            value='',
+        ))
+
+        al_group = stk_page.add_group('Aligned Event ObsPy Stream Export')
+        al_group.add_item(CheckBoxPrefItem(
+            name='export_aligned_stream',
+            label='export aligned individual-event ObsPy Stream',
+            value=False,
+            tool_tip='Writes an ObsPy Stream containing all M x N_ch aligned event traces + _meta.csv.',
+        ))
+        al_group.add_item(SingleChoicePrefItem(
+            name='aligned_stream_format',
+            label='aligned stream format',
+            value='mseed',
+            limit=('mseed', 'pickle', 'both'),
+            tool_tip=(
+                'mseed: Lossless FLOAT64 MiniSEED + _meta.csv (archival, obspy.read-ready).\n'
+                'pickle: ObsPy PICKLE preserving tr.stats.redpy directly on each trace.\n'
+                'both: Write both .mseed and .pkl.'
+            ),
+        ))
+        al_group.add_item(SingleChoicePrefItem(
+            name='aligned_stream_time_mode',
+            label='trace timestamp mode',
+            value='true_utc',
+            limit=('true_utc', 'common_reference'),
+            tool_tip=(
+                'true_utc: Real aligned earthquake UTC starttimes on identical sample grids.\n'
+                'common_reference: All traces shifted to 2000-01-01T00:00:00 - pre_sec.'
+            ),
+        ))
+        al_group.add_item(CheckBoxPrefItem(
+            name='aligned_stream_apply_norm',
+            label='apply pre-stack normalization to aligned stream',
+            value=False,
+            tool_tip='Unchecked (default) preserves true relative event amplitudes in the aligned stream.',
+        ))
+        al_group.add_item(CheckBoxPrefItem(
+            name='aligned_stream_per_station',
+            label='split aligned stream into one file per channel',
+            value=False,
+        ))
+
     def edit(self):
         show_node_preferences(self.pref_manager, title='REDPy Outputs & Reports Preferences')
 
@@ -410,6 +594,112 @@ class RedpyOutputNode(package_nodes.CollectionNode):
                         include_orphans=bool(self.pref_manager.get_value('include_orphans_in_catalog')),
                         log=self.logger,
                     )
+
+                # 9. HDF5 Family Waveform Stacks & Aligned Individual-Event ObsPy Streams
+                if bool(self.pref_manager.get_value('export_family_stacks')):
+                    fnums = parse_family_list(
+                        self.pref_manager.get_value('stack_families'),
+                        len(detector),
+                    )
+                    if fnums:
+                        custom_dir = str(self.pref_manager.get_value('stack_output_dir') or '').strip()
+                        stacks_dir = (
+                            os.path.abspath(custom_dir)
+                            if custom_dir
+                            else os.path.join(detector.get('output_folder'), 'stacks')
+                        )
+                        sta_filter = str(self.pref_manager.get_value('stack_stations') or '').strip()
+                        pre_s = float(self.pref_manager.get_value('stack_pre_sec') or 0.0)
+                        post_s = float(self.pref_manager.get_value('stack_post_sec') or 0.0)
+                        align_mode = str(self.pref_manager.get_value('stack_align_mode') or 'none').strip()
+                        max_shift = float(self.pref_manager.get_value('stack_max_shift_sec') or 0.20)
+                        min_cc = float(self.pref_manager.get_value('stack_min_cc') or 0.0)
+                        two_pass = bool(self.pref_manager.get_value('stack_two_pass'))
+
+                        stack_op = str(self.pref_manager.get_value('stack_operator') or 'mean').strip()
+                        pws_pow = float(self.pref_manager.get_value('stack_pws_power') or 2.0)
+                        norm_mode = str(self.pref_manager.get_value('stack_normalization') or 'window_amp').strip()
+                        norm_out = bool(self.pref_manager.get_value('stack_normalize_output'))
+                        w_mseed = bool(self.pref_manager.get_value('stack_write_mseed'))
+                        w_npz = bool(self.pref_manager.get_value('stack_write_npz'))
+                        w_csv = bool(self.pref_manager.get_value('stack_write_csv'))
+                        p_fig = bool(self.pref_manager.get_value('stack_plot_figure'))
+                        p_fmt = str(self.pref_manager.get_value('stack_plot_format') or 'png').strip()
+
+                        exp_aligned = bool(self.pref_manager.get_value('export_aligned_stream'))
+                        al_fmt = str(self.pref_manager.get_value('aligned_stream_format') or 'mseed').strip()
+                        al_tmode = str(self.pref_manager.get_value('aligned_stream_time_mode') or 'true_utc').strip()
+                        al_norm = bool(self.pref_manager.get_value('aligned_stream_apply_norm'))
+                        al_per_sta = bool(self.pref_manager.get_value('aligned_stream_per_station'))
+
+                        pad_s = max_shift if align_mode != 'none' else 0.0
+                        summaries = []
+                        for fnum in fnums:
+                            bundle = extract_family_waveforms_from_detector(
+                                detector=detector,
+                                fnum=fnum,
+                                station_filter=sta_filter,
+                                pre_sec=pre_s,
+                                post_sec=post_s,
+                                pad_shift_sec=pad_s,
+                            )
+                            if bundle is None:
+                                self.logger.warning(
+                                    "RedpyOutputNode: Skipping family %d (no matching stations/members).",
+                                    fnum,
+                                )
+                                continue
+
+                            stack_res = compute_family_stack(
+                                bundle,
+                                align_mode=align_mode,
+                                max_shift_sec=max_shift,
+                                two_pass=two_pass,
+                                min_cc_for_stack=min_cc,
+                                stack_operator=stack_op,
+                                pws_power=pws_pow,
+                                normalize_mode=norm_mode,
+                                normalize_stack_output=norm_out,
+                            )
+                            summary = export_family_stack_products(
+                                stack_res,
+                                output_dir=stacks_dir,
+                                write_stack_mseed=w_mseed,
+                                write_stack_npz=w_npz,
+                                write_stack_csv=w_csv,
+                                plot_figure=p_fig,
+                                plot_format=p_fmt,
+                                export_aligned_stream=exp_aligned,
+                                aligned_stream_format=al_fmt,
+                                aligned_stream_time_mode=al_tmode,
+                                aligned_stream_apply_norm=al_norm,
+                                aligned_stream_per_station=al_per_sta,
+                            )
+                            summaries.append(summary)
+                            self.logger.info(
+                                "[REDPy HDF5 Stack] %s | M=%d events, %d channels | "
+                                "CC=%.2f | SNR_gain=%.2f -> %s",
+                                summary['fam_key'],
+                                summary['n_events_total'],
+                                summary['n_channels'],
+                                summary['mean_cc_to_stack'],
+                                summary['mean_snr_gain'],
+                                stacks_dir,
+                            )
+
+                        if summaries and bool(self.pref_manager.get_value('export_result_bag')):
+                            publish_stack_summary_result(
+                                summaries,
+                                result_bag=self.result_bag,
+                                origin_name=self.name,
+                                origin_resource=self.rid,
+                                sub_directory=('redpy', str(detector.get('groupname'))),
+                                save_dir=proc_dir,
+                            )
+                    else:
+                        self.logger.warning(
+                            "RedpyOutputNode: No valid family indices for Family Stacks."
+                        )
         finally:
             if detector is not None:
                 try:

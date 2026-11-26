@@ -2,7 +2,7 @@
 
 The **`psysmon_redpy`** package integrates **REDPy** (*Repeating Earthquake Detector in Python*, v1.2.0, [USGS / Alicia Hotovec-Ellis](https://code.usgs.gov/vsc/REDPy)) into the **pSysmon** seismological processing and monitoring framework.
 
-This guide provides a complete technical overview of how `psysmon_redpy` is implemented as a non-invasive external pSysmon package, a full parameter reference for the `TraceDisplay` plugin and all three collection nodes (including the optional `base_config_file` REDPy `settings.cfg` template mechanism), end-to-end best-practice workflows, and an operational troubleshooting checklist.
+This guide provides a complete technical overview of how `psysmon_redpy` is implemented as a non-invasive external pSysmon package, a full parameter reference for the `TraceDisplay` plugin and all four collection/looper nodes (including the optional `base_config_file` REDPy `settings.cfg` template mechanism and both HDF5 & `EventLooper` family waveform stacking / aligned `obspy.Stream` exporters), end-to-end best-practice workflows, and an operational troubleshooting checklist.
 
 ---
 
@@ -27,7 +27,7 @@ To unite both frameworks cleanly while keeping upstream **REDPy** (`/home/db/Sof
               │ obspy.Stream            │ (lat, lon, SCNL)       │ Preferences /
               ▼                         ▼                        │ SQL Catalogs
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│                      psysmon_redpy (7 Collision-Proof Modules)               │
+│                      psysmon_redpy (9 Collision-Proof Modules)               │
 │                                                                              │
 │  [RedpyTriggerView] (TraceDisplay ViewPlugin — plugins_redpy_trigger.py)     │
 │  • Zero `redpy` imports (protects wxPython WXAgg backend)                    │
@@ -41,20 +41,23 @@ To unite both frameworks cleanly while keeping upstream **REDPy** (`/home/db/Sof
 │  • Scoped runtime compat context (NumPy 2.4 np.in1d, SciPy irfft workers)    │
 │  • Writes <looper_dir>/redpy/{redpy_settings.cfg, h5/*.h5, runs/<group>/}    │
 │                                    │                                         │
-│                   ┌────────────────┴────────────────┐                        │
-│                   ▼                                 ▼                        │
-│  [RedpyOutputNode] (redpy_output.py)   [RedpyCatalogManageNode] (redpy_manage.py)
-│  • Force re-plot & custom timelines    • Remove families / prune small fams  │
-│  • Detailed HTML reports & .npy matrix • Clear junk / extend HDF5 schema     │
-│  • Vector PDF overview & family plots  • Compare vs CSV / pSysmon catalog    │
-│  • Junk QC plots & meta.html           • Distant families & median locations │
-└───────────────────┬─────────────────────────────────┬────────────────────────┘
-                    │                                 │
-                    ▼                                 ▼
+│            ┌───────────────────────┼───────────────────────┐                 │
+│            ▼                       ▼                       ▼                 │
+│  [RedpyOutputNode]        [RedpyCatalogManageNode]  [RedpyFamilyStackNode]   │
+│  (redpy_output.py)        (redpy_manage.py)         (redpy_family_stack.py)  │
+│  • Force re-plot & PDFs   • Remove / prune fams     • Runs under EventLooper │
+│  • Reports & junk plots   • Clear junk & expand     • Raw / 3C (E,N,Z) stacks│
+│  • Tab 6: HDF5 Family     • Catalog compare &       • per_station_3c + lag   │
+│    Stacks & Aligned         median locations          bandpass (align_fmin/x)│
+│    ObsPy Streams (via redpy_stack.py)               • Aligned ObsPy Streams  │
+└────────────┬───────────────────────┬───────────────────────┬─────────────────┘
+             │                       │                       │
+             ▼                       ▼                       ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                        Native REDPy & pSysmon Outputs                        │
 │  • REDPy HDF5 + Bokeh HTML + PNG + PDF + catalog.txt / swarm.csv             │
-│  • pSysmon ResultBag: TableResult CSVs (redpy_repeaters, redpy_families)     │
+│  • Family Stacks: famNNNNN_stack.{mseed,npz,csv,png} + aligned ObsPy Streams │
+│  • pSysmon ResultBag CSVs (redpy_repeaters, redpy_families, family_stacks)   │
 │  • Opt-in SQL EventCatalog (`redpy_<groupname>`) -> TraceDisplay/EventLooper │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -81,8 +84,8 @@ Several subtle runtime interactions between pSysmon and REDPy are explicitly eng
    Upstream REDPy calls `matplotlib.use('agg')` at import time inside `redpy/outputs/image.py` and `redpy/outputs/mapping.py`. Importing `redpy` inside pSysmon's interactive wxPython GUI process can disrupt `TraceDisplay`'s `WXAgg` canvas. Therefore:
 
    - **No module in `psysmon_redpy` imports `redpy` at module import time.**
-   - All three collection nodes lazy-import `redpy` strictly inside `execute()` / `cleanup()` (which execute inside pSysmon's headless worker subprocess `cecSubProcess.py`).
-   - `plugins_redpy_trigger.py` **never imports `redpy` at all**. Its STA/LTA, coincidence trigger, gap check, waveform/spectral kurtosis, MAD outlier ratio, and Frequency Index (`np.abs(np.real(rfft))`) calculations are implemented directly with ObsPy, NumPy, and SciPy with exact numerical parity to REDPy v1.2.0.
+   - All collection nodes lazy-import `redpy` strictly inside `execute()` / `cleanup()` (which execute inside pSysmon's headless worker subprocess `cecSubProcess.py`).
+   - `plugins_redpy_trigger.py`, `redpy_stack.py`, and `redpy_family_stack.py` **never import `redpy` at all**. Diagnostic stack figures in `redpy_stack.py` use Matplotlib's OO `Figure` + `FigureCanvasAgg` directly (zero `pyplot` state machine and zero leaked figures).
 
 3. **Scoped Runtime Compatibility & Performance Context (`redpy_runtime_context`)**:
    All REDPy calls execute inside [`redpy_runtime_context(fft_workers=...)`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_adapter.py):
@@ -117,17 +120,21 @@ When executed inside a `TimeWindowLooper` or `EventLooper`, `RedpyDetectorNode` 
 │   ├── h5/
 │   │   └── <groupname>.h5              # Native REDPy PyTables HDF5 database
 │   ├── runs/
-│   │   └── <groupname>/                # Bokeh HTML timelines, families/, reports/, junk/, catalogs
+│   │   └── <groupname>/                # Bokeh HTML timelines, families/, reports/, junk/, stacks/
 │   │       ├── overview.html
 │   │       ├── overview_recent.html
 │   │       ├── catalog.txt
 │   │       ├── catalog_families.txt
 │   │       ├── swarm.csv
-│   │       └── families/
+│   │       ├── families/
+│   │       └── stacks/                 # Option 1 HDF5 stacks & aligned ObsPy Streams
 │   └── log/
 ├── redpy_repeaters/                    # pSysmon ResultBag TableResult CSV
-└── redpy_families/                     # pSysmon ResultBag TableResult CSV
+├── redpy_families/                     # pSysmon ResultBag TableResult CSV
+└── redpy_family_stacks/                # pSysmon ResultBag TableResult CSV (stack QC summary)
 ```
+
+Option 2 ([`RedpyFamilyStackNode`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_family_stack.py)) writes its 3C / full-bandwidth stacks and aligned event gathers into `<event_looper_dir>/redpy_stacks/` (or any custom `output_dir`) and publishes `redpy_family_stacks` into the `EventLooper` output directory.
 
 Because `redpy_settings.cfg` uses absolute paths (with guaranteed trailing `os.sep` on `outputpath`), the resulting database is 100% compatible with both `RedpyOutputNode` / `RedpyCatalogManageNode` and upstream REDPy CLI tools such as `redpy-remove-family-gui -c <looper_dir>/redpy/redpy_settings.cfg`.
 
@@ -148,12 +155,14 @@ Rather than altering pSysmon's project SQL schema (`.ppr`) with custom tables, `
 
 | Module | Primary Symbols | Role |
 | :--- | :--- | :--- |
-| [`__init__.py`](file:///home/db/Software/psysmon/psysmon_redpy/__init__.py) | `collection_node_modules`, `plugin_modules` | Package metadata (`version = "0.1.0"`, `docEntryPoint = "REDPy_psysmon_guide.md"`), locale safeguard, zero `redpy` imports. |
+| [`__init__.py`](file:///home/db/Software/psysmon/psysmon_redpy/__init__.py) | `collection_node_modules`, `plugin_modules` | Package metadata (`version = "0.2.0"`, `docEntryPoint = "REDPy_psysmon_guide.md"`), locale safeguard, zero `redpy` imports. |
 | [`redpy_utils.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_utils.py) | `write_redpy_config`, `extract_channel_metadata`, `export_to_psysmon_event_catalog`, `publish_redpy_results` | 5-level config materialization, geometry & virtual array centroids, JSON preset I/O, `ResultBag` publishing, bulk SQL `EventCatalog` export/load. |
 | [`redpy_adapter.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_adapter.py) | `redpy_runtime_context`, `create_psysmon_waveform_adapter` | Zero-disk `PsysmonWaveformAdapter(Waveform)`, fast strided decimation, safe `__deepcopy__`, NumPy 2.4 & SciPy `irfft` worker context manager. |
+| [`redpy_stack.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_stack.py) | `align_family_waveforms`, `compute_family_stack`, `export_family_stack_products`, `plot_family_stack_figure` | Shared pure-NumPy/SciPy/ObsPy family alignment, mean/median/PWS stacking, automatic QC metrics (`mean_cc_to_stack`, `snr_gain`), `FLOAT64` MiniSEED / Pickle `obspy.Stream` export, and headless `FigureCanvasAgg` plotting. |
 | [`plugins_redpy_trigger.py`](file:///home/db/Software/psysmon/psysmon_redpy/plugins_redpy_trigger.py) | `RedpyTriggerView`, `RedpyTriggerViewNode`, `compute_network_triggers_and_qc` | Interactive `TraceDisplay` `ViewPlugin` (zero `redpy` import), live STA/LTA + coincidence + Junk/Teleseism QC + `winlen` overlay + JSON preset export. |
 | [`redpy_detector.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_detector.py) | `RedpyDetectorNode` | `LooperCollectionChildNode` supporting `TimeWindowLooper` (`backfill`/`bothfill`) and `EventLooper` (`catfill`), checkpoints, concise logging, cleanup exports. |
-| [`redpy_output.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_output.py) | `RedpyOutputNode`, `parse_family_list` | Standalone `CollectionNode` for force re-plotting, custom timelines, detailed HTML reports, vector PDFs, junk QC plots, `meta.html`, and exports. |
+| [`redpy_output.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_output.py) | `RedpyOutputNode`, `parse_family_list` | Standalone `CollectionNode` for force re-plotting, custom timelines, detailed HTML reports, vector PDFs, junk QC plots, `meta.html`, Option 1 HDF5 family stacks & aligned `obspy.Stream` export, and SQL/ResultBag exports. |
+| [`redpy_family_stack.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_family_stack.py) | `RedpyFamilyStackNode` | `LooperCollectionChildNode` under `EventLooper` for Option 2 full-bandwidth / 3C (`E, N, Z`) family waveform stacking (`per_station_3c` + optional `align_fmin`/`align_fmax`) and aligned individual-event `obspy.Stream` export. |
 | [`redpy_manage.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_manage.py) | `RedpyCatalogManageNode` | Standalone `CollectionNode` for explicit removal, small-family pruning (`listonly=True` safe default), junk clearing, HDF5 table expansion, catalog comparison, and family locations. |
 
 ---
@@ -412,6 +421,30 @@ serr = 5.0
 | | `psysmon_output_catalog_name` | TextEdit | `''` | SQL `EventCatalog` name (blank = `redpy_<groupname>`). |
 | | `psysmon_export_mode` | SingleChoice | `replace_catalog` | `replace_catalog` or `append_new`. |
 | | `include_orphans_in_catalog` | CheckBox | `False` | Include current orphans in the SQL `EventCatalog` export. |
+| **Family Stacks** *(Selection & Alignment)* | `export_family_stacks` | CheckBox | `False` | Master toggle to compute Option 1 HDF5 family stacks and/or aligned event `obspy.Stream` gathers directly from `<groupname>.h5` (`rtable`, works for `nsta == 1` and `nsta > 1`). |
+| | `stack_families` | TextEdit | `all` | Family indices, inclusive ranges, or `all` (e.g. `0, 2, 5-8`). |
+| | `stack_stations` | TextEdit | `''` | Optional comma/space-separated station codes or globs (`''` = all stations). |
+| | `stack_pre_sec` | FloatSpin | `0.0` s | Pre-onset duration (`0.0` = REDPy standard `0.5 * winlen / samprate`). |
+| | `stack_post_sec` | FloatSpin | `0.0` s | Post-onset duration (`0.0` = REDPy standard `1.5 * winlen / samprate`). |
+| | `stack_align_mode` | SingleChoice | `none` | Fine sub-sample lag refinement: `none` (use REDPy stored `windowStart`), `network_sync`, or `per_channel`. |
+| | `stack_max_shift_sec` | FloatSpin | `0.20` s | Maximum $\pm$lag refinement search window (s). |
+| | `stack_min_cc` | FloatSpin | `0.0` | Optional correlation cutoff (`0.0` = keep all valid non-zero traces). |
+| | `stack_two_pass` | CheckBox | `False` | Run a second alignment pass against the interim family stack. |
+| **Family Stacks** *(Stacked Output)* | `stack_operator` | SingleChoice | `mean` | Stacking operator: `mean` (+ std), `median` (+ `1.4826 * MAD`), or `pws` (Schimmel & Paulssen 1997 Phase-Weighted Stack). |
+| | `stack_pws_power` | FloatSpin | `2.0` | Phase coherence exponent $\nu$ when `stack_operator = pws`. |
+| | `stack_normalization` | SingleChoice | `window_amp` | Pre-stack per-event normalization: `window_amp` (equal-weight per event using REDPy `windowAmp`), `none` (true amplitude mean), `rms`, or `peak`. |
+| | `stack_normalize_output` | CheckBox | `False` | Optional post-stack rescaling so the exported stack peaks at `1.0`. |
+| | `stack_write_mseed` | CheckBox | `True` | Export 1-trace-per-channel stacked waveform as lossless `FLOAT64` MiniSEED (`famNNNNN_stack.mseed`). |
+| | `stack_write_npz` | CheckBox | `True` | Export NumPy archive (`famNNNNN_stack.npz`) with `stack`, `spread`, `t_rel_s`, `n_valid`, `mean_cc_to_stack`, and `snr_gain`. |
+| | `stack_write_csv` | CheckBox | `False` | Export tabular CSV (`famNNNNN_stack.csv`) with `t_rel_s` and per-channel stack & spread columns. |
+| | `stack_plot_figure` | CheckBox | `True` | Render headless `FigureCanvasAgg` diagnostic figure showing aligned members, $\pm 1\sigma$/MAD envelope, core trace, stack, `mean_cc`, and `SNR gain`. |
+| | `stack_plot_format` | SingleChoice | `png` | Stack figure format: `png` or `pdf`. |
+| | `stack_output_dir` | DirBrowse | `''` | Custom output directory (blank = `<run_dir>/stacks/`). |
+| **Family Stacks** *(Aligned Event Stream)* | `export_aligned_stream` | CheckBox | `False` | Independently export an `obspy.Stream` containing all $M \times N_{\text{ch}}$ aligned individual event waveforms + companion `famNNNNN_aligned_events_meta.csv`. |
+| | `aligned_stream_format` | SingleChoice | `mseed` | `mseed` (`FLOAT64` MiniSEED + `_meta.csv`), `pickle` (ObsPy `PICKLE` preserving `tr.stats.redpy`), or `both`. |
+| | `aligned_stream_time_mode` | SingleChoice | `true_utc` | `true_utc` (real aligned earthquake UTC starttimes on identical sample grids) or `common_reference` (`2000-01-01T00:00:00 - pre_sec`). |
+| | `aligned_stream_apply_norm` | CheckBox | `False` | Leave unchecked to preserve true relative event amplitudes inside the aligned stream; check to export pre-normalized traces. |
+| | `aligned_stream_per_station` | CheckBox | `False` | When checked, splits the aligned stream into one file per channel (`famNNNNN_<net>.<sta>.<loc>.<cha>_aligned.<ext>`). |
 
 ---
 
@@ -455,6 +488,48 @@ serr = 5.0
 
 ---
 
+## 2.5 `RedpyFamilyStackNode` (`LooperCollectionChildNode` — Option 2)
+
+*Node name: **`REDPy Family Stacker`** (`category = 'Repeating Earthquakes'`). Runs as a child node under pSysmon's **`EventLooper`** (optionally downstream of `ProcessingStackLooperChild`) to stack raw broadband, custom-filtered, or full 3-component (`E`, `N`, `Z`) waveforms directly from pSysmon `WaveClients` and/or export aligned individual-event `obspy.Stream` gathers.*
+
+| Tab / Group | Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **Selection & Window** *(Selection)* | `family_filter` | TextEdit | `all` | Filter REDPy `fam_NNNNN` events by family index, range, or `all` (e.g. `0, 2, 5-8`). Non-REDPy catalogs without `fam_*` tags are grouped cleanly under `all_events`. |
+| | `station_filter` | TextEdit | `''` | Optional comma/space-separated station codes or globs (`''` = all stations loaded by `EventLooper`). |
+| | `channel_filter` | TextEdit | `''` | Optional comma/space-separated channel codes or globs (e.g. `HHZ,HHN,HHE` or `*Z`; blank = all channels). |
+| **Selection & Window** *(Snippet & Guards)* | `pre_event_sec` | FloatSpin | `5.0` s | Seconds kept before `event.start_time` ($t = 0$). |
+| | `post_event_sec` | FloatSpin | `15.0` s | Seconds kept after `event.start_time` ($t = 0$). |
+| | `edge_buffer_sec` | FloatSpin | `5.0` s | Extra margin requested from `EventLooper` to protect upstream `ProcessingStackLooperChild` filtering (tapers/PAZ/bandpass). |
+| | `max_events_per_family` | IntegerSpin | `0` | Optional RAM cap on buffered events per family (`0` = unlimited; emits a warning if total buffered memory exceeds 500 MB). |
+| **Alignment** | `align_mode` | SingleChoice | `per_station_3c` | • `per_station_3c`: Groups sensors by `(net, sta, loc)`, computes sub-sample lag on `align_component` (`Z`), and shifts `E`, `N`, `Z` synchronously so S–P timing & polarization stay intact.<br>• `network_sync`: Single robust event lag (in seconds) applied across all stations (heterogeneous sample-rate safe).<br>• `per_channel`: Independent sub-sample lag per channel.<br>• `none`: Trust SQL catalog `event.start_time` without shifting (still records zero-lag CC). |
+| | `align_component` | TextEdit | `Z` | Case-insensitive channel suffix used as the lag-estimation reference in `per_station_3c` / `network_sync` (falls back to highest-SNR component if absent). |
+| | `align_win_pre_sec` | FloatSpin | `1.0` s | Seconds before $t = 0$ used during cross-correlation lag estimation. |
+| | `align_win_post_sec` | FloatSpin | `5.0` s | Seconds after $t = 0$ used during cross-correlation lag estimation. |
+| | `max_shift_sec` | FloatSpin | `0.50` s | Maximum $\pm$lag search range in seconds. |
+| | `align_fmin` | FloatSpin | `0.0` Hz | Optional temporary lower corner frequency (4-pole zero-phase SOS bandpass) applied **strictly to a copy during lag estimation** (`0.0` = disabled). Keeps exported raw/broadband 3C waveforms 100% unfiltered. |
+| | `align_fmax` | FloatSpin | `0.0` Hz | Optional temporary upper corner frequency for lag estimation (`0.0` = disabled; auto-clamped below Nyquist). |
+| | `min_cc_for_stack` | FloatSpin | `0.0` | Optional correlation cutoff excluding low-similarity outlier traces from the stack (`0.0` = include all valid traces). |
+| | `use_core_as_reference` | CheckBox | `True` | Automatically uses the event tagged `core` as the alignment reference (falls back to highest-SNR valid event if absent). |
+| | `two_pass_alignment` | CheckBox | `False` | Re-aligns all members in a second pass against the higher-SNR interim stack. |
+| **Stacking** *(Method)* | `stack_operator` | SingleChoice | `mean` | `mean` (+ std), `median` (+ `1.4826 * MAD`), or `pws` (Phase-Weighted Stack). |
+| | `pws_power` | FloatSpin | `2.0` | Phase coherence exponent $\nu$ when `stack_operator = pws`. |
+| | `normalize_mode` | SingleChoice | `window_amp` | Pre-stack per-event normalization: `window_amp` (peak inside alignment window), `none` (true amplitude), `rms`, or `peak`. |
+| | `normalize_stack_output` | CheckBox | `False` | Optional post-stack rescaling so the exported stack peaks at `1.0`. |
+| **Stacking** *(Exports & Plots)* | `write_stack_mseed` | CheckBox | `True` | Export stacked waveform as lossless `FLOAT64` MiniSEED (`famNNNNN_stack.mseed`). |
+| | `write_stack_npz` | CheckBox | `True` | Export NumPy archive (`famNNNNN_stack.npz`) with `stack`, `spread`, `t_rel_s`, `n_valid`, `mean_cc_to_stack`, and `snr_gain`. |
+| | `write_stack_csv` | CheckBox | `False` | Export tabular CSV (`famNNNNN_stack.csv`). |
+| | `plot_stacks` | CheckBox | `True` | Render headless `FigureCanvasAgg` diagnostic figure (`famNNNNN_stack.png` / `.pdf`). |
+| | `plot_format` | SingleChoice | `png` | Stack figure format: `png` or `pdf`. |
+| | `output_dir` | DirBrowse | `''` | Custom output directory (blank = `<event_looper_dir>/redpy_stacks/`). |
+| **Aligned Event Stream** | `export_aligned_stream` | CheckBox | `False` | Independently export an `obspy.Stream` containing all $M \times N_{\text{ch}}$ aligned individual event waveforms + companion `_meta.csv`. |
+| | `aligned_stream_format` | SingleChoice | `mseed` | `mseed` (`FLOAT64` MiniSEED + `_meta.csv`), `pickle` (ObsPy `PICKLE` preserving `tr.stats.redpy`), or `both`. |
+| | `aligned_stream_time_mode` | SingleChoice | `true_utc` | `true_utc` (real aligned earthquake UTC starttimes on identical sample grids) or `common_reference` (`2000-01-01T00:00:00 - pre_sec`). |
+| | `aligned_stream_apply_norm` | CheckBox | `False` | Unchecked (default) preserves true relative event amplitudes inside the aligned stream. |
+| | `aligned_stream_per_station` | CheckBox | `False` | Split aligned stream into one file per channel (`famNNNNN_<net>.<sta>.<loc>.<cha>_aligned.<ext>`). |
+| | `export_result_bag` | CheckBox | `True` | Publish `redpy_family_stacks` summary `TableResult` CSV into the `EventLooper` output directory. |
+
+---
+
 # 3. End-to-End Best-Practice Workflows
 
 ## Workflow 1: Visual Trigger Tuning in `TraceDisplay` &rarr; Continuous `TimeWindowLooper` (`backfill`)
@@ -480,7 +555,7 @@ serr = 5.0
 
 3. **Execute & Review**:
 
-   - Execute the collection. Monitor concise per-window progress in the pSysmon log (`Window 1 [...] processed in 3.2s | total triggers=42, orphans=12, repeaters=24, families=4, junk=6`).
+   - Execute the collection. Monitor concise per-window progress in the pSysmon log (`[REDPy] ... | +42 triggers (+6 junk) | totals: orphans=12, repeaters=24, families=4`).
    - Open `<looper_dir>/redpy/runs/<groupname>/overview.html` in a web browser.
 
 ---
@@ -525,12 +600,87 @@ When `export_psysmon_event_catalog = True` is enabled on `RedpyDetectorNode`, `R
 
 ---
 
+## Workflow 5: Computing Mean Family Waveforms & Exporting Aligned Event `obspy.Stream` Gathers
+
+`psysmon_redpy` v0.2.0 provides two complementary ways to compute high-SNR stacked family waveforms and/or export aligned individual-event `obspy.Stream` gathers.
+
+### Choosing Option 1 vs. Option 2
+
+| Use Case | Recommended Option |
+| :--- | :--- |
+| Instant mean/median/PWS stack of the exact channels & passband already inside `<groupname>.h5` (including `nsta == 1` runs) | **Option 1**: [`RedpyOutputNode`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_output.py) &rarr; **Tab 6 (`Family Stacks`)** |
+| Raw / broadband, custom-filtered, PAZ-deconvolved, or **3-component (`E`, `N`, `Z`)** stacks & aligned event gathers with arbitrary window length | **Option 2**: `EventLooper` (on `redpy_<groupname>`) &rarr; optional `ProcessingStackLooperChild` &rarr; [`RedpyFamilyStackNode`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_family_stack.py) |
+
+### Option 1 — Fast HDF5 Family Stacking (`RedpyOutputNode` Tab 6)
+
+1. Add **`REDPy Outputs & Reports`** to a collection and select your looper folder in **Data Source &rarr; `redpy_dir`**.
+2. *(Optional for speed)* In **Standard Outputs**, uncheck `run_force_plot` if you only want to compute stacks without regenerating Bokeh timelines.
+3. Open **Tab 6 (`Family Stacks`)**:
+
+   - Check **`export_family_stacks = True`**, set `stack_families` (e.g. `0, 2, 5-8` or `all`), and optionally restrict `stack_stations` (e.g. `AP231, AP232`).
+   - Leave `stack_align_mode = none` to use REDPy's stored alignment, or choose `network_sync` / `per_channel` for sub-sample Fourier lag refinement.
+   - Choose `stack_operator` (`mean`, `median`, or `pws`) and `stack_normalization` (`window_amp` for equal-weight events, `none` for true amplitude). Optionally check `stack_normalize_output` if you want a unit-peak (`1.0`) template.
+   - To export all individual aligned event waveforms as an `obspy.Stream`, check **`export_aligned_stream = True`** (default `aligned_stream_format = mseed` writes lossless `FLOAT64` MiniSEED + `_meta.csv`; choose `pickle` or `both` to keep `tr.stats.redpy` attached directly on every trace).
+
+4. Outputs are written to `<looper_dir>/redpy/runs/<groupname>/stacks/` alongside a `redpy_family_stacks` summary CSV in `ResultBag`.
+
+### Option 2 — Full-Bandwidth & 3-Component Stacking (`RedpyFamilyStackNode` under `EventLooper`)
+
+1. Ensure your REDPy run has been exported to a pSysmon SQL `EventCatalog` (`redpy_<groupname>`).
+2. Add an **`EventLooper`**, select catalog `redpy_<groupname>`, select **all 3 components (`E`, `N`, `Z`)** of your desired stations, and optionally filter by `event_tag = fam_00001` (or leave `event_tag` blank to stack multiple/all families automatically in one run).
+3. *(Optional)* Add **`ProcessingStackLooperChild`** as child #1 (e.g. `detrend` &rarr; `remove response (paz)` &rarr; custom bandpass, or omit filtering completely for raw broadband stacks).
+4. Add **`REDPy Family Stacker`** as child #2:
+
+   - Set `pre_event_sec` (e.g. `5.0` s) and `post_event_sec` (e.g. `15.0` s), plus optional `family_filter`, `station_filter`, and `channel_filter`.
+   - Keep **`align_mode = per_station_3c`** and `align_component = Z` so fine sub-sample lags are estimated on the vertical channel and applied **synchronously** to `E`, `N`, and `Z` (preserving S–P phase timing and particle motion).
+   - **Tip for raw broadband data**: Set **`align_fmin = 1.0`** and **`align_fmax = 10.0`** Hz in the **Alignment** tab. Cross-correlation lags are then estimated cleanly on a temporary filtered copy (immune to <1 Hz microseisms) while your exported 3C stacks and aligned event `obspy.Stream` remain **100% raw / unfiltered**.
+   - Check **`export_aligned_stream = True`** if you also want the full aligned individual-event `obspy.Stream` gather (`aligned_stream_apply_norm = False` preserves true relative event amplitudes).
+
+5. Outputs are written to `<event_looper_dir>/redpy_stacks/` with automatic `mean_cc_to_stack` and `snr_gain` QC metrics.
+
+### Reading Exported Products in Python / ObsPy
+
+```python
+import numpy as np
+import pandas as pd
+from obspy import read
+
+# 1. Read the stacked mean/median/PWS waveform (1 trace per channel, lossless FLOAT64)
+st_stack = read('stacks/fam00001_stack.mseed')
+print(st_stack)
+
+# 2. Load exact stack + spread (±1σ or MAD) + automatic QC metrics from .npz
+npz = np.load('stacks/fam00001_stack.npz', allow_pickle=False)
+t_rel = npz['t_rel_s']             # relative time axis [s], t=0 at aligned event onset
+mean_wf = npz['stack']             # shape (n_channels, npts)
+spread_wf = npz['spread']          # ±1σ (mean/pws) or 1.4826*MAD (median)
+print('Channels:', npz['channels'])
+print('Mean CC to stack:', npz['mean_cc_to_stack'])
+print('Stack SNR gain:', npz['snr_gain'])
+
+# 3. Read all aligned individual event waveforms as an ObsPy Stream
+st_events = read('stacks/fam00001_aligned_events.mseed')
+meta = pd.read_csv('stacks/fam00001_aligned_events_meta.csv')
+
+# Extract aligned 2D event matrix (M x npts) for one station/channel immediately:
+sta_traces = st_events.select(station='AP231', channel='*Z')
+event_matrix = np.vstack([tr.data for tr in sta_traces])
+
+# If aligned_stream_format was 'pickle' or 'both', per-event metadata lives right on tr.stats:
+# st_pkl = read('stacks/fam00001_aligned_events.pkl')
+# print(st_pkl[0].stats.redpy)  # {'fam_key': 'fam_00001', 'lag_s': ..., 'cc_to_ref': ..., ...}
+```
+
+---
+
 # 4. Troubleshooting & Operational Checklist
 
 | Symptom / Requirement | Cause & Solution |
 | :--- | :--- |
 | **`RedpyDetectorNode` aborts with chunked-mode error** | `TimeWindowLooper` was configured with `process_chunked` (single channel per call). REDPy requires multi-station streams for coincidence (`nstac`) and multi-channel correlation (`ncor`). Disable chunked mode in `TimeWindowLooper`. |
+| **`RedpyFamilyStackNode` aborts with `event=None`** | `RedpyFamilyStackNode` was placed under `TimeWindowLooper`. Move it inside an **`EventLooper`** configured with `redpy_<groupname>` (or any pSysmon SQL `EventCatalog`). |
 | **Warning about `window_overlap > 0`** | `RedpyDetectorNode` already requests its own `pre_stream_length` and `post_stream_length` buffers from the looper. Set `window_overlap = 0` in `TimeWindowLooper` to avoid redundant overlapping sub-windows. |
+| **Noisy/drifting lags when stacking raw broadband 3C data** | Low-frequency microseismic drift (<1 Hz) can bias raw cross-correlation. Set `align_fmin` / `align_fmax` (e.g. `1.0`–`10.0` Hz) in `RedpyFamilyStackNode`'s **Alignment** tab to filter only during lag estimation while keeping exported waveforms unfiltered. |
 | **Inflated trigger counts with `ArrayStackingNode`** | Using `ArrayStackingNode` in `output_mode = 'replicate'` feeds identical copies of each stacked beam into REDPy, inflating `nstac` and `ncor`. Always use **`output_mode = 'replace'`** upstream of `RedpyDetectorNode` and `RedpyTriggerView`. |
 | **Warning when resuming earlier than `rtable.attrs.ptime`** | Resuming an existing HDF5 database with timestamps earlier than the last processed time (`ptime`) while `expire_orphans = True` can prematurely expire newly inserted orphans. Process chronologically or set `expire_orphans = false` when backfilling historical gaps. |
 | **Refusal to overwrite SQL `EventCatalog`** | In `replace_catalog` mode, `psysmon_redpy` refuses to overwrite catalogs that lack `author_uri == 'redpy'` and `[psysmon_redpy]` to protect manual catalogs. Use a dedicated `redpy_<groupname>` catalog name. |

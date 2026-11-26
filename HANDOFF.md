@@ -7,12 +7,12 @@
 ## 1. Executive Summary & Session Provenance
 
 - **Source Conversation ID**: [`6414a5bc-9b51-42e9-bf8e-dd57ffffba31`](file:///home/db/.gemini/antigravity/brain/6414a5bc-9b51-42e9-bf8e-dd57ffffba31/.system_generated/logs/transcript_full.jsonl)
-- **Primary Objective**: Design and implement a clean, high-performance, non-invasive external pSysmon package (`psysmon_redpy`) integrating REDPy v1.2.0 repeating-earthquake detection, interactive STA/LTA + QC tuning, post-processing reports/PDFs, and catalog curation seamlessly into pSysmon's workflow engine and SQL `EventCatalog`.
-- **Architectural Policy**: **Core REDPy code (`/home/db/Software/REDPy`) is kept 100% untouched.** All adaptation, runtime compatibility shims, GUI dialogs, `TraceDisplay` plugin math, and SQL/ResultBag bridges live exclusively inside `psysmon_redpy`.
+- **Primary Objective**: Design and implement a clean, high-performance, non-invasive external pSysmon package (`psysmon_redpy`) integrating REDPy v1.2.0 repeating-earthquake detection, interactive STA/LTA + QC tuning, post-processing reports/PDFs, family waveform stacking & aligned `obspy.Stream` export, and catalog curation seamlessly into pSysmon's workflow engine and SQL `EventCatalog`.
+- **Architectural Policy**: **Core REDPy code (`/home/db/Software/REDPy`) is kept 100% untouched.** All adaptation, runtime compatibility shims, GUI dialogs, `TraceDisplay` plugin math, stacking/alignment engines, and SQL/ResultBag bridges live exclusively inside `psysmon_redpy`.
 
 ### Key Working Directories & Environment
 - **REDPy Core Library (Untouched)**: [`/home/db/Software/REDPy`](file:///home/db/Software/REDPy) (v1.2.0, installed editable via `--no-deps -e` into pSysmon's `uv` venv)
-- **Integration Package**: [`/home/db/Software/psysmon/psysmon_redpy`](file:///home/db/Software/psysmon/psysmon_redpy) (Local Git repo, branch `main`, `v0.1.0`)
+- **Integration Package**: [`/home/db/Software/psysmon/psysmon_redpy`](file:///home/db/Software/psysmon/psysmon_redpy) (Local Git repo, branch `main`, `v0.2.0`)
 - **pSysmon Framework & `uv` Venv**: [`/home/db/Software/psysmon`](file:///home/db/Software/psysmon) (Python `3.13.5`, `numpy 2.4.1`, `scipy 1.17.0`, `pandas 2.3.3`, `obspy 1.5.1`, `matplotlib 3.10.8`, `wxPython 4.2.4`, `tables 3.11.1`, `bokeh 3.10.2`, `cartopy 0.26.0`, `scikit-learn 1.9.1`)
 - **Sibling External Package**: [`/home/db/Software/psysmon/psysmon_seismic`](file:///home/db/Software/psysmon/psysmon_seismic) (coexists side-by-side via `ext_pkg_dir = "/home/db/Software/psysmon"` in `~/.config/psysmon/psysmon.cfg`)
 
@@ -24,32 +24,38 @@
 flowchart TD
     subgraph pSysmon ["pSysmon Core & Data Management"]
         Raw["WaveClients & GeometryInventory"] --> TD["TraceDisplay (Interactive Tuning & Browsing)"]
-        Raw --> Looper{"TimeWindowLooper (backfill / bothfill)<br/>OR<br/>EventLooper (catfill)"}
+        Raw --> Looper{"TimeWindowLooper (backfill / bothfill)<br/>OR<br/>EventLooper (catfill / 3C stacking)"}
         Looper --> PStack["ProcessingStackLooperChild (Optional)<br/>(Detrend, ArrayStacking, PAZ, Bandpass, Decimate)"]
     end
 
-    subgraph psysmon_redpy ["psysmon_redpy (7 Collision-Proof Modules)"]
+    subgraph psysmon_redpy ["psysmon_redpy (9 Collision-Proof Modules)"]
         TD --> Plug["plugins_redpy_trigger.py<br/>RedpyTriggerView (ViewPlugin)<br/>• Pure ObsPy/NumPy/SciPy (Zero redpy import)<br/>• Live STA/LTA + nstac + QC + winlen<br/>• Export Trigger Preset (.json)"]
         Plug -.->|"JSON preset"| Det
 
         PStack --> Det["redpy_detector.py<br/>RedpyDetectorNode (LooperCollectionChildNode)<br/>• redpy_adapter.py: PsysmonWaveformAdapter + Compat<br/>• redpy_utils.py: Geometry, 5-Level Config & SQL Export<br/>• Per-Window Logs & Optional Mid-Run Checkpoints"]
 
-        Det --> H5["<looper_dir>/redpy/<br/>• redpy_settings.cfg<br/>• h5/<groupname>.h5<br/>• runs/<groupname>/ (HTML, PNG, Catalogs)"]
+        PStack --> FStk["redpy_family_stack.py<br/>RedpyFamilyStackNode (EventLooper Child)<br/>• Raw / 3C (E,N,Z) family stacks (Option 2)<br/>• per_station_3c + lag-only align_fmin/fmax<br/>• Aligned ObsPy Stream (.mseed/.pkl + _meta.csv)"]
 
-        H5 --> Out["redpy_output.py<br/>RedpyOutputNode (CollectionNode)<br/>• Force Re-plot & Timeline Overrides<br/>• Detailed HTML Reports + .npy Matrix<br/>• Vector PDFs, Junk QC Plots & meta.html"]
+        Det --> H5["<looper_dir>/redpy/<br/>• redpy_settings.cfg<br/>• h5/<groupname>.h5<br/>• runs/<groupname>/ (HTML, PNG, stacks/, Catalogs)"]
 
-        H5 --> Mgt["redpy_manage.py<br/>RedpyCatalogManageNode (CollectionNode)<br/>• Remove Families / Prune Small (listonly=True)<br/>• Clear Junk & Extend Table<br/>• Catalog Compare & Family Locations"]
+        H5 --> Out["redpy_output.py<br/>RedpyOutputNode (CollectionNode)<br/>• Force Re-plot, Reports, PDFs, Junk & meta.html<br/>• Tab 6: HDF5 Family Stacks & Aligned Streams (Option 1)"]
+
+        H5 --> Mgt["redpy_manage.py<br/>RedpyCatalogManageNode (CollectionNode)<br/>• Remove Families / Prune Small (listonly=True)<br/>• Clear Junk, Extend Table & Catalog Compare"]
     end
 
-    subgraph NativeOutputs ["pSysmon Native Outputs"]
+    subgraph NativeOutputs ["pSysmon & ObsPy Outputs"]
         RB["ResultBag (TableResult CSVs)"]
         EC["Existing SQL event_catalog / event<br/>(Dedicated 'redpy_<groupname>' catalog)"]
+        STK["Stack & Aligned Gather Files<br/>(FLOAT64 .mseed, .pkl, .npz, .csv, .png/.pdf)"]
     end
 
     Det -.-> RB
     Det -.-> EC
     Out -.-> RB
     Out -.-> EC
+    Out -.-> STK
+    FStk -.-> RB
+    FStk -.-> STK
     Mgt -.-> RB
     Mgt -.-> EC
     EC -.->|"show events / EventLooper<br/>(tag: fam_00001 or core)"| TD
@@ -58,55 +64,47 @@ flowchart TD
 ### 2.1 Implemented Modules
 | Module | Primary Class / Functions | Role & Capabilities |
 | :--- | :--- | :--- |
-| [`__init__.py`](file:///home/db/Software/psysmon/psysmon_redpy/__init__.py) | Package metadata & exports | Registers `collection_node_modules = ['redpy_detector', 'redpy_output', 'redpy_manage']`, `plugin_modules = ['plugins_redpy_trigger']`, `docEntryPoint = "REDPy_psysmon_guide.md"`, locale safeguard, zero `redpy` imports. |
-| [`redpy_utils.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_utils.py) | `write_redpy_config`, `extract_channel_metadata`, `export_to_psysmon_event_catalog`, `publish_redpy_results` | 5-level `redpy_settings.cfg` materialization (supporting `base_config_file` & JSON preset), geometry/virtual-array centroid lookup, `ResultBag` `TableResult` CSVs, bulk SQL `EventCatalog` export with `author_uri='redpy'` overwrite guard. |
+| [`__init__.py`](file:///home/db/Software/psysmon/psysmon_redpy/__init__.py) | Package metadata & exports | `version = "0.2.0"`, registers `collection_node_modules = ['redpy_detector', 'redpy_output', 'redpy_manage', 'redpy_family_stack']`, `plugin_modules = ['plugins_redpy_trigger']`, `docEntryPoint = "REDPy_psysmon_guide.md"`, locale safeguard, zero `redpy` imports. |
+| [`redpy_utils.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_utils.py) | `write_redpy_config`, `extract_channel_metadata`, `export_to_psysmon_event_catalog`, `publish_redpy_results` | 5-level `redpy_settings.cfg` materialization (`base_config_file` & JSON preset), geometry & virtual-array centroid lookup, `ResultBag` `TableResult` CSVs, bulk SQL `EventCatalog` export with `author_uri='redpy'` overwrite guard. |
 | [`redpy_adapter.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_adapter.py) | `redpy_runtime_context`, `create_psysmon_waveform_adapter` | Zero-disk `PsysmonWaveformAdapter(Waveform)`, fast strided decimation when `skip_redpy_filter=True`, safe `__deepcopy__`, NumPy 2.4 `np.in1d` shim, SciPy `irfft` 1D/2D `workers` router, `plt.close('all')` cleanup. |
+| [`redpy_stack.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_stack.py) | `align_family_waveforms`, `compute_family_stack`, `export_family_stack_products`, `plot_family_stack_figure` | Shared pure-NumPy/SciPy/ObsPy family alignment (int+frac Fourier shift, heterogeneous multi-rate safe, `per_station_3c`, optional `align_fmin`/`align_fmax`), `mean`/`median`/`pws` stacking, automatic QC (`mean_cc_to_stack`, `snr_gain`), `FLOAT64` `.mseed` / `.pkl` `obspy.Stream` export, and headless `FigureCanvasAgg` plotting. |
 | [`plugins_redpy_trigger.py`](file:///home/db/Software/psysmon/psysmon_redpy/plugins_redpy_trigger.py) | `RedpyTriggerView`, `RedpyTriggerViewNode`, `compute_network_triggers_and_qc` | Interactive `TraceDisplay` `ViewPlugin` (zero `redpy` import), live STA/LTA + `nstac` coincidence + Junk/Teleseism QC + `winlen` overlay + min-max plot decimation + JSON preset export. |
 | [`redpy_detector.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_detector.py) | `RedpyDetectorNode` | 5-tab `LooperCollectionChildNode` supporting `TimeWindowLooper` (`backfill`/`bothfill`) and `EventLooper` (`catfill`), parent-aware buffers, checkpoints, concise per-window logs, and cleanup exports. |
-| [`redpy_output.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_output.py) | `RedpyOutputNode`, `parse_family_list` | 5-tab standalone `CollectionNode` for force re-plotting, timeline overrides, detailed HTML reports (`.npy` matrix), PDF overview/family plots, junk plots, `meta.html`, and exports. |
+| [`redpy_output.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_output.py) | `RedpyOutputNode`, `parse_family_list` | 6-tab standalone `CollectionNode` for force re-plotting, timeline overrides, detailed HTML reports (`.npy` matrix), PDF overview/family plots, junk plots, `meta.html`, Option 1 HDF5 family stacks & aligned `obspy.Stream` export, and SQL/ResultBag exports. |
+| [`redpy_family_stack.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_family_stack.py) | `RedpyFamilyStackNode` | 4-tab `LooperCollectionChildNode` under `EventLooper` for Option 2 full-bandwidth / 3C (`E`, `N`, `Z`) family waveform stacking (`per_station_3c` + lag-only `align_fmin`/`align_fmax`) and aligned individual-event `obspy.Stream` export. |
 | [`redpy_manage.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_manage.py) | `RedpyCatalogManageNode` | 4-tab standalone `CollectionNode` for explicit removal, small-family pruning (`listonly=True` safe dry-run default), junk clearing, HDF5 table expansion, catalog comparison, and median family locations. |
-| [`REDPy_psysmon_guide.md`](file:///home/db/Software/psysmon/psysmon_redpy/REDPy_psysmon_guide.md) | User & Architecture Guide | Complete technical reference covering external package architecture, every plugin/node parameter, `base_config_file` template precedence/examples, 4 workflows, and troubleshooting. |
+| [`REDPy_psysmon_guide.md`](file:///home/db/Software/psysmon/psysmon_redpy/REDPy_psysmon_guide.md) | User & Architecture Guide | Complete technical reference covering external package architecture, every plugin/node parameter, `base_config_file` precedence/examples, 5 workflows (including ObsPy stack/gather analysis snippets), and troubleshooting. |
 
 ---
 
 ## 3. Key Technical Challenges & Implemented Solutions
 
-1. **Matplotlib Backend Protection (`WXAgg` vs `Agg`)**: Upstream `redpy/outputs/image.py` and `mapping.py` call `matplotlib.use('agg')` at import time. All 7 modules avoid top-level `redpy` imports (strictly lazy inside `execute()`/`cleanup()`), and `plugins_redpy_trigger.py` never imports `redpy` at all — reproducing REDPy v1.2.0 STA/LTA, gap check, kurtosis, MAD outlier ratio, and `np.abs(np.real(rfft))` Frequency Index natively via ObsPy/NumPy/SciPy.
-2. **Python 3.13 / NumPy 2.4 & SciPy Threading**: `redpy/detector.py:1026` calls `np.in1d` (removed in NumPy 2.0+) and `redpy/correlation.py:93-96` hardcodes `irfft(..., workers=10)` even for 1D 513-sample alignments. `redpy_runtime_context(fft_workers=...)` scopes both fixes cleanly and restores globals on exit.
-3. **`cecSubProcess.py` `sys.path` Isolation**: All modules are prefixed (`redpy_*` / `plugins_redpy_*`) and imported via qualified `psysmon_redpy.*` paths so `psysmon_seismic` and `psysmon_redpy` never collide on `sys.path`.
-4. **`Detector.expand()` `deepcopy(self)`**: `PsysmonWaveformAdapter` holds zero `project`/DB/GUI refs and implements `__deepcopy__` with a shallow `stream` reference.
-5. **Dual-Looper Buffer Sizing & Guards**: `pre_stream_length` / `post_stream_length` adapt dynamically to `TimeWindowLooper` vs `EventLooper` (`catfill` needs `4*atrig` pre / `5*atrig + maxdt` post), chunked single-channel mode is rejected cleanly, `window_overlap > 0` and out-of-order `resume_existing` vs `rtable.attrs.ptime` emit actionable warnings, and 0-event `cleanup()` no-ops safely.
-6. **Non-Invasive Dedicated SQL `EventCatalog`**: Reuses pSysmon's existing `event_catalog` and `event` SQL tables (zero `.ppr` schema mutation) with `bulk_insert=True`, `author_uri='redpy'` overwrite guard, `duration >= 1.01 s` (`EventLooper` compatibility), zero-padded `fam_00001` tags (`LIKE '%tag%'` collision-proof), and `description` summary for `TraceDisplay`'s `show events`.
-7. **`TraceDisplay` API & Matplotlib 3.10 Safety**: `RedpyTriggerView.plotStation(self, displayManager, dataManager, station)` matches `tracedisplay.py:1617`'s camelCase call signature, and `RedpyTriggerViewNode` overrides `clear_annotation_artist` / `plot_annotation_vline` / `plot_annotation_vspan` to avoid Matplotlib 3.10's `ArtistList.remove()` failure.
-8. **5-Level `base_config_file` Merge Precedence & Path Invariants**: Merges REDPy defaults &rarr; optional `base_config_file` &rarr; GUI prefs &rarr; optional `trigger_preset_file` &rarr; authoritative pSysmon paths/geometry, always enforcing absolute paths and trailing `os.sep` on `outputpath`.
+1. **Matplotlib Backend Protection (`WXAgg` vs `Agg`)**: Zero top-level `redpy` imports across all 9 modules; `plugins_redpy_trigger.py`, `redpy_stack.py`, and `redpy_family_stack.py` never import `redpy` at all; stack plots use OO `matplotlib.figure.Figure` + `FigureCanvasAgg` strictly.
+2. **Python 3.13 / NumPy 2.4 & SciPy Threading**: `redpy_runtime_context(fft_workers=...)` shims `np.in1d = np.isin`, routes 1D `irfft` to `workers=1` and 2D to `fft_workers`, and cleans up figures on exit.
+3. **`cecSubProcess.py` `sys.path` Isolation**: All modules are prefixed (`redpy_*` / `plugins_redpy_*`) with qualified imports so `psysmon_seismic` and `psysmon_redpy` never collide.
+4. **Zero-Wrap-Around Sub-Sample & Synchronous 3C Alignment**: Splits lags into exact integer time-domain buffer slices plus tiny `|frac| <= 0.5` Fourier phase shifts; groups 3C sensors by `(net, sta, loc)` so `Z` lags shift `E/N/Z` synchronously; supports optional `align_fmin`/`align_fmax` filtering strictly on a temporary lag-estimation copy so raw broadband 3C exports remain unfiltered; tracks `sr_by_ch` independently for heterogeneous multi-rate networks.
+5. **Independent Stack & Aligned Event `obspy.Stream` Exporters**: Decouples pre-stack normalization (`window_amp` default), post-stack unit-peak rescaling (`False`), and aligned-event stream normalization (`False` — keeps true relative amplitudes); writes lossless `FLOAT64` MiniSEED (+ `_meta.csv`) and optional ObsPy `PICKLE` (preserving `tr.stats.redpy`) with both `true_utc` and `common_reference` timestamp modes.
+6. **Non-Invasive Dedicated SQL `EventCatalog`**: Reuses pSysmon's existing `event_catalog`/`event` tables with `bulk_insert=True`, `author_uri='redpy'` overwrite guard, `duration >= 1.01 s`, zero-padded `fam_00001` tags, and rich `description`.
 
 ---
 
 ## 4. Verification & Test Suite
 
-All 7 modules and all 21 audited pSysmon/REDPy integration seams are verified by an automated 15-test headless suite in [`psysmon_redpy/tests/test_integration.py`](file:///home/db/Software/psysmon/psysmon_redpy/tests/test_integration.py).
+All 9 modules and all integration seams are verified by an automated **21-test** headless suite in [`psysmon_redpy/tests/test_integration.py`](file:///home/db/Software/psysmon/psysmon_redpy/tests/test_integration.py).
 
 ### How to Run Tests
 ```bash
 PYTHONPATH=/home/db/Software/psysmon:/home/db/Software/REDPy /home/db/Software/psysmon/bin/python -m unittest -v psysmon_redpy.tests.test_integration
 ```
 
-### Test Coverage Overview (15 Tests)
-- `test_01_package_discovery_lazy_import_and_syspath_isolation`: `PackageManager` co-discovery with `psysmon_seismic`, `cecSubProcess` `sys.path` isolation, zero `redpy` import, Matplotlib backend safety.
-- `test_02_geometry_and_virtual_array_centroids`: SCNL ordering, `''`/`'--'` normalization, virtual array centroids.
-- `test_03_config_generation_precedence_and_trailing_slash`: 5-level merge precedence, `base_config_file` niche keys, trailing `os.sep`, invariant clamping.
-- `test_04_trigger_plugin_exact_parity_and_masked_arrays`: Exact parity vs REDPy STA/LTA, gap check, kurtosis, MAD outlier ratio, `np.abs(np.real(rfft))` FI, `MaskedArray`, min-max decimation, duplicate-trace warning, camelCase `plotStation`, JSON preset round-trip.
-- `test_05_backfill_time_window_looper_and_checkpoints`: Synthetic repeating wavelets across 2 windows with `checkpoint_outputs_every_n_windows=1`, HDF5/HTML/PNG/catalogs, `ResultBag` CSVs.
-- `test_06_skip_redpy_filter_decimation_and_missing_station`: `skip_redpy_filter=True` 400 Hz &rarr; 100 Hz strided decimation + missing-station padding.
-- `test_07_adapter_deepcopy_during_detector_expand`: `Detector.expand()` (`deepcopy(self)`) with active `PsysmonWaveformAdapter`.
-- `test_08_chunked_mode_guard_and_dual_looper_buffers`: Chunked-mode rejection, dual-looper buffer sizing, 0-event `cleanup()`.
-- `test_09_event_looper_catfill_mode`: `EventLooper` `catfill` with `force_trigger=True` and `False`.
-- `test_10_resume_existing_h5_and_out_of_order_warning`: Incremental `resume_existing` append + `ptime` out-of-order warning.
-- `test_11_output_node_reports_pdfs_and_junk`: Detailed HTML reports (`.npy` matrix), PDF overview/family plots, junk QC plots, zero leaked MPL figures.
-- `test_12_catalog_manage_node_numpy24_and_compare`: Family removal under NumPy 2.4 (`np.in1d` shim), small-family `listonly=True` dry-run vs commit, junk clear, CSV comparison (`matches.csv`).
-- `test_13_sql_event_catalog_bulk_export_tags_and_guard`: In-memory SQLite replica of `event_catalog`/`event` verifying bulk insert, `duration >= 1.01`, `description`, `LIKE '%fam_00001%'` tag isolation, `replace_catalog` sync, and non-REDPy overwrite refusal.
-- `test_14_node_pickling_and_json_roundtrip`: `pickle` + `ProjectFileEncoder`/`ProjectFileDecoder` round-trip on all 3 nodes.
-- `test_15_viewnode_matplotlib310_annotations`: `RedpyTriggerViewNode` annotation helpers under Matplotlib 3.10.
+### Test Coverage Overview (21 Tests)
+- `test_01`–`test_15`: Core discovery & `sys.path` isolation, virtual array centroids, 5-level config precedence, trigger plugin exact parity & `MaskedArray`, `backfill` + checkpoints, `skip_redpy_filter` + missing station, `Detector.expand()` `deepcopy`, chunked guard & dual-looper buffers, `EventLooper` `catfill`, `resume_existing` + `ptime` warning, `RedpyOutputNode` reports/PDFs/junk, `RedpyCatalogManageNode` NumPy 2.4 + compare, SQL `EventCatalog` bulk export + overwrite guard, `pickle` + `CollectionFileEncoder`/`Decoder` round-trip (all 4 nodes), Matplotlib 3.10 `ViewNode` annotations.
+- `test_16_stack_math_subsample_alignment_and_dead_traces`: Sub-sample shift recovery (`+0.35` smp to `< 0.02` smp), `mean`/`median`/`pws`, `normalize_stack_output`, automatic `mean_cc_to_stack` & `snr_gain` QC metrics, dead/zero-trace exclusion.
+- `test_17_output_node_hdf5_family_stack_and_aligned_stream`: Option 1 HDF5 stack-only, aligned-stream-only, and combined exports with station filtering, `FLOAT64` `.mseed` + `.pkl` (`tr.stats.redpy`) + `_meta.csv`, `true_utc` vs `common_reference`, `per_station_files=True`, `aligned_stream_apply_norm`, headless PNG, zero leaked `plt` figures.
+- `test_18_event_looper_3c_family_stack_and_bandpass_align`: Option 2 3C (`HHZ/HHN/HHE`) multi-family `EventLooper` run with strong low-frequency microseismic drift + jitter + S–P lag proving `per_station_3c` + `align_fmin`/`align_fmax` aligns accurately while keeping exported 3C waveforms unfiltered and preserving S–P timing, plus heterogeneous multi-rate stations (`200 Hz` + `100 Hz`).
+- `test_19_event_looper_stack_guards_and_ungrouped_catalog`: `TimeWindowLooper` (`event=None`) abort guard, 0-event `cleanup()`, `max_events_per_family` cap, and ungrouped `all_events` catalog stacking.
+- `test_20_single_station_hdf5_stack`: Option 1 numeric stack + aligned stream + plot when `nsta == 1`.
+- `test_21_upstream_redpy_untouched`: Verifies `/home/db/Software/REDPy` remains 100% clean.
 
 ---
 
@@ -118,6 +116,6 @@ When starting a fresh conversation, provide this prompt to resume immediately wi
 Please read the project handoff document at:
 /home/db/Software/psysmon/psysmon_redpy/HANDOFF.md
 
-The REDPy and psysmon_redpy integration (v0.1.0) is complete, stable, and verified with 15 passing tests.
+The REDPy and psysmon_redpy integration (v0.2.0) is complete, stable, and verified with 21 passing tests.
 Please pick up from here and help me with: [DESCRIBE YOUR TASK HERE]
 ```
