@@ -171,7 +171,7 @@ Rather than altering pSysmon's project SQL schema (`.ppr`) with custom tables, `
 
 ## 2.1 `RedpyTriggerView` (`TraceDisplay` `ViewPlugin`)
 
-*Activated from the `TraceDisplay` ribbon bar under **`view` &rarr; `REDPy STA/LTA`**. Opens a dedicated characteristic-function pane beneath each displayed channel and evaluates network coincidence + QC across all currently visible stations.*
+*Activated from the `TraceDisplay` ribbon bar or menu under **`View` &rarr; `REDPy STA/LTA`** (shortcut: **`Ctrl+R`**), with its preferences dock toggled via **`View` &rarr; `Preferences` &rarr; `REDPy STA/LTA`** (shortcut: **`Alt+R`**). Opens a dedicated characteristic-function pane beneath each displayed channel and evaluates network coincidence + QC across all currently visible stations.*
 
 | Group | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -537,7 +537,7 @@ serr = 5.0
 1. **Inspect & Tune in `TraceDisplay`**:
 
    - Open a representative 1–24 hour window containing known local events, spikes, and noise in `TraceDisplay`.
-   - Activate **`view` &rarr; `REDPy STA/LTA`** from the ribbon bar.
+   - Activate **`View` &rarr; `REDPy STA/LTA`** from the ribbon bar or press **`Ctrl+R`** (and press **`Alt+R`** to open/hide the REDPy STA/LTA preferences dock).
    - If you plan to filter inside `ProcessingStackLooperChild`, configure that exact filter in `TraceDisplay`'s Processing Stack and leave `apply_redpy_bandpass = False`. Otherwise, check `apply_redpy_bandpass = True` and tune `fmin`, `fmax`, and `samprate`.
    - Adjust `swin`, `lwin`, `trigon`, `trigoff`, `nstac`, `winlen`, and QC thresholds (`kurtmax`, `kurtfmax`, `oratiomax`, `telefi`, `teleok`) and click **Recompute & Redraw** until real local events turn **green** (`accept`), spikes turn **red** (`junk`), and teleseisms turn **purple** (`tele`).
    - Click **Save Trigger Preset (.json)** and save e.g. `redpy_trigger_preset.json` inside your project folder.

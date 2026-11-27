@@ -573,13 +573,62 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
         dups = trig_mod._detect_duplicate_traces(dup_st)
         self.assertEqual(len(dups), 1)
 
-        # 6. Exact camelCase plotStation signature matching tracedisplay.py:1617
+        # 6. Exact camelCase plotStation signature & TraceDisplay shortcuts (Ctrl+R / Alt+R)
         if psysmon.wx_available:
+            import wx
+            import psysmon.core.packageSystem as pkg_sys
+
             sig = inspect.signature(trig_mod.RedpyTriggerView.plotStation)
             self.assertEqual(
                 list(sig.parameters.keys()),
                 ['self', 'displayManager', 'dataManager', 'station'],
             )
+
+            plugin = trig_mod.RedpyTriggerView()
+            self.assertEqual(plugin.accelerator_string, 'CTRL+R')
+            self.assertEqual(plugin.pref_accelerator_string, 'ALT+R')
+
+            # Verify wx.AcceleratorEntry parses CTRL+R / ALT+R without Shift (lowercase 'r')
+            view_entry = wx.AcceleratorEntry()
+            self.assertTrue(view_entry.FromString(plugin.accelerator_string))
+            self.assertEqual(view_entry.GetFlags(), wx.ACCEL_CTRL)
+            self.assertEqual(view_entry.GetFlags() & wx.ACCEL_SHIFT, 0)
+            self.assertEqual(view_entry.GetKeyCode(), ord('R'))
+
+            pref_entry = wx.AcceleratorEntry()
+            self.assertTrue(pref_entry.FromString(plugin.pref_accelerator_string))
+            self.assertEqual(pref_entry.GetFlags(), wx.ACCEL_ALT)
+            self.assertEqual(pref_entry.GetFlags() & wx.ACCEL_SHIFT, 0)
+            self.assertEqual(pref_entry.GetKeyCode(), ord('R'))
+
+            # Cross-package conflict audit across core pSysmon + external packages
+            pkg_dirs = [
+                os.path.join(os.path.dirname(psysmon.__file__), 'packages'),
+                '/home/db/Software/psysmon',
+            ]
+            pkg_mgr = pkg_sys.PackageManager(parent=None, packageDirectories=pkg_dirs)
+            pkg_mgr.scan4Package()
+            claimed = {'CTRL+R', 'ALT+R'}
+            for cls in pkg_mgr.plugins.get('TraceDisplay', []):
+                if cls.__name__ == 'RedpyTriggerView':
+                    continue
+                inst = cls()
+                for attr in ('accelerator_string', 'pref_accelerator_string'):
+                    val = getattr(inst, attr, None)
+                    if val:
+                        self.assertNotIn(
+                            val.strip().upper(),
+                            claimed,
+                            f"Shortcut conflict with {cls.__name__}.{attr}={val!r}",
+                        )
+                for sc_name, sc in (getattr(inst, 'shortcuts', None) or {}).items():
+                    val = sc.get('accelerator_string') if isinstance(sc, dict) else None
+                    if val:
+                        self.assertNotIn(
+                            val.strip().upper(),
+                            claimed,
+                            f"Shortcut conflict with {cls.__name__}.shortcuts[{sc_name!r}]={val!r}",
+                        )
 
         # 7. JSON preset save / load round-trip
         with tempfile.TemporaryDirectory() as tmpdir:

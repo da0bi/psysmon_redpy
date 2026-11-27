@@ -20,9 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Option 2 — Full-Bandwidth / 3C `RedpyFamilyStackNode` (`redpy_family_stack.py`)**:
   - New `LooperCollectionChildNode` (`REDPy Family Stacker`) running under pSysmon's `EventLooper` (optionally downstream of `ProcessingStackLooperChild`) to stack raw, custom-filtered, or full 3-component (`E`, `N`, `Z`) waveforms directly from pSysmon `WaveClients`.
   - Automatically groups SQL `EventCatalog` events by `fam_NNNNN` tags (or `all_events` for non-REDPy catalogs), defaults to synchronous `per_station_3c` alignment, and includes optional bandpass-only-for-alignment (`align_fmin`, `align_fmax`) so fine lags can be estimated on a temporary filtered copy while exported broadband 3C waveforms remain untouched.
+- **TraceDisplay Keyboard Shortcuts for `RedpyTriggerView` (`plugins_redpy_trigger.py`)**:
+  - Bound **`Ctrl+R`** (`accelerator_string = 'CTRL+R'`) to toggle the `REDPy STA/LTA` trigger view and **`Alt+R`** (`pref_accelerator_string = 'ALT+R'`) to toggle the `REDPy STA/LTA` preferences dock (matching native `DetectStaLta` `CTRL+D` / `ALT+D` without conflict).
 - **Documentation & Expanded Verification**:
-  - Updated `REDPy_psysmon_guide.md` with Tab 6 of `RedpyOutputNode`, Section 2.5 (`RedpyFamilyStackNode`), and Workflow 5 (including Python/ObsPy analysis snippets).
-  - Expanded automated integration test suite in `tests/test_integration.py` from 15 to 21 tests covering sub-sample shift accuracy, dead-trace exclusion, HDF5 & 3C `EventLooper` stacking, bandpass-only-for-alignment, aligned `obspy.Stream` `.mseed`/`.pkl` export, single-station stacking, and looper guards.
+  - Updated `REDPy_psysmon_guide.md` with Tab 6 of `RedpyOutputNode`, Section 2.5 (`RedpyFamilyStackNode`), Workflow 5 (including Python/ObsPy analysis snippets), and `TraceDisplay` shortcuts (`Ctrl+R` / `Alt+R`).
+  - Expanded automated integration test suite in `tests/test_integration.py` from 15 to 21 tests covering sub-sample shift accuracy, dead-trace exclusion, HDF5 & 3C `EventLooper` stacking, bandpass-only-for-alignment, aligned `obspy.Stream` `.mseed`/`.pkl` export, single-station stacking, looper guards, and `RedpyTriggerView` shortcut parsing & cross-package conflict checks.
 
 ---
 

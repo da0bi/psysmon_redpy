@@ -525,9 +525,11 @@ if psysmon.wx_available:
                 getattr(icons, 'hand_pro_icon_16', None)
                 or getattr(icons, 'waveform_icon_16', None)
             )
-            # Avoid conflicting with DetectStaLta (CTRL+D / ALT+D)
-            self.accelerator_string = None
-            self.pref_accelerator_string = None
+            # Mirror DetectStaLta (CTRL+D / ALT+D) without conflict.
+            # In wxPython, 'CTRL+R' / 'ALT+R' bind to lowercase 'r' (no Shift)
+            # and display as Ctrl+R / Alt+R in TraceDisplay menus.
+            self.accelerator_string = 'CTRL+R'
+            self.pref_accelerator_string = 'ALT+R'
 
             self._create_preferences()
 
