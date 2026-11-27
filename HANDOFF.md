@@ -13,7 +13,7 @@
 ### Key Working Directories & Environment
 - **REDPy Core Library (Untouched)**: [`/home/db/Software/REDPy`](file:///home/db/Software/REDPy) (v1.2.0, installed editable via `--no-deps -e` into pSysmon's `uv` venv)
 - **Integration Package**: [`/home/db/Software/psysmon/psysmon_redpy`](file:///home/db/Software/psysmon/psysmon_redpy) (Local Git repo, branch `main`, `v0.2.0`)
-- **pSysmon Framework & `uv` Venv**: [`/home/db/Software/psysmon`](file:///home/db/Software/psysmon) (Python `3.13.5`, `numpy 2.4.1`, `scipy 1.17.0`, `pandas 2.3.3`, `obspy 1.5.1`, `matplotlib 3.10.8`, `wxPython 4.2.4`, `tables 3.11.1`, `bokeh 3.10.2`, `cartopy 0.26.0`, `scikit-learn 1.9.1`)
+- **pSysmon Framework & `uv` Venv**: [`/home/db/Software/psysmon`](file:///home/db/Software/psysmon) (`.venv` managed by `pyproject.toml` + `uv.lock`; Python `3.13.5`, `numpy 2.4.2`, `scipy 1.18.1`, `pandas 2.3.3`, `obspy 1.5.1`, `matplotlib 3.10.9`, `wxPython 4.2.4`, `tables 3.11.1`, `bokeh 3.10.2`, `cartopy 0.26.0`, `scikit-learn 1.9.1`)
 - **Sibling External Package**: [`/home/db/Software/psysmon/psysmon_seismic`](file:///home/db/Software/psysmon/psysmon_seismic) (coexists side-by-side via `ext_pkg_dir = "/home/db/Software/psysmon"` in `~/.config/psysmon/psysmon.cfg`)
 
 ---
@@ -94,7 +94,7 @@ All 9 modules and all integration seams are verified by an automated **21-test**
 
 ### How to Run Tests
 ```bash
-PYTHONPATH=/home/db/Software/psysmon:/home/db/Software/REDPy /home/db/Software/psysmon/bin/python -m unittest -v psysmon_redpy.tests.test_integration
+PYTHONPATH=/home/db/Software/psysmon:/home/db/Software/REDPy /home/db/Software/psysmon/.venv/bin/python -m unittest -v psysmon_redpy.tests.test_integration
 ```
 
 ### Test Coverage Overview (21 Tests)

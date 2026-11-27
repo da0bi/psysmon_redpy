@@ -64,13 +64,13 @@ To unite both frameworks cleanly while keeping upstream **REDPy** (`/home/db/Sof
 
 ### 1.1 Environment Setup (`uv`) & Non-Invasive Dependency Strategy
 
-pSysmon runs inside its dedicated `uv`-managed Python virtual environment at `/home/db/Software/psysmon` (Python 3.13.5, `numpy 2.4.1`, `scipy 1.17.0`, `pandas 2.3.3`, `obspy 1.5.1`, `matplotlib 3.10.8`, `wxPython 4.2.4`).
+pSysmon runs inside its dedicated `uv`-managed Python virtual environment at `/home/db/Software/psysmon/.venv` (managed by `/home/db/Software/psysmon/pyproject.toml` and `uv.lock`; Python 3.13.5, `numpy 2.4.2`, `scipy 1.18.1`, `pandas 2.3.3`, `obspy 1.5.1`, `matplotlib 3.10.9`, `wxPython 4.2.4`).
 
-REDPy's additional runtime dependencies (`tables`, `bokeh>=3.0`, `cartopy`, `scikit-learn`) and REDPy itself are installed directly into that venv without downgrading or altering pSysmon's existing scientific stack:
+REDPy's additional runtime dependencies (`tables`, `bokeh>=3.0`, `cartopy`, `scikit-learn`) and REDPy itself are declared in `/home/db/Software/psysmon/pyproject.toml` and synced into `.venv` via `uv sync` (or equivalently installed without altering pSysmon's existing scientific stack):
 
 ```bash
-uv pip install --python /home/db/Software/psysmon/bin/python tables "bokeh>=3.0" cartopy scikit-learn
-uv pip install --python /home/db/Software/psysmon/bin/python --no-deps -e /home/db/Software/REDPy
+uv pip install --python /home/db/Software/psysmon/.venv/bin/python tables "bokeh>=3.0" cartopy scikit-learn
+uv pip install --python /home/db/Software/psysmon/.venv/bin/python --no-deps -e /home/db/Software/REDPy
 ```
 
 ### 1.2 External Package Isolation & Lazy-Import Architecture
@@ -592,7 +592,7 @@ When `export_psysmon_event_catalog = True` is enabled on `RedpyDetectorNode`, `R
 - **Native Interactive GUI Removal**: You can also run upstream REDPy's Tk GUI directly against any pSysmon-generated run:
 
   ```bash
-  /home/db/Software/psysmon/bin/redpy-remove-family-gui -c <looper_dir>/redpy/redpy_settings.cfg
+  /home/db/Software/psysmon/.venv/bin/redpy-remove-family-gui -c <looper_dir>/redpy/redpy_settings.cfg
   ```
 
 - **Resuming Multi-Month Runs**: Set `run_mode = resume_existing`, point `existing_redpy_dir` to the previous looper folder, and set `TimeWindowLooper`'s start time chronologically *after* the previous run's end time.

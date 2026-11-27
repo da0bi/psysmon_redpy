@@ -7,7 +7,7 @@ Comprehensive 15-test automated verification suite for psysmon_redpy.
 
 Run via:
     PYTHONPATH=/home/db/Software/psysmon:/home/db/Software/REDPy \
-        /home/db/Software/psysmon/bin/python -m unittest -v \
+        /home/db/Software/psysmon/.venv/bin/python -m unittest -v \
         psysmon_redpy.tests.test_integration
 '''
 
