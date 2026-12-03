@@ -21,6 +21,12 @@ from obspy.core.utcdatetime import UTCDateTime
 import psysmon
 import psysmon.core.result as psy_result
 
+from psysmon_redpy.redpy_duration import (
+    DURATION_FILTER_DEFAULTS,
+    DURATION_PRESET_KEYS,
+    normalize_duration_params,
+)
+
 logger = logging.getLogger(__name__)
 
 # Complete set of valid REDPy v1.2.0 [Settings] keys and their default values.
@@ -120,7 +126,8 @@ REDPY_DEFAULTS = {
 }
 
 # Keys that are transferred between TraceDisplay's RedpyTriggerView preset
-# and RedpyDetectorNode.
+# and RedpyDetectorNode (includes psysmon_redpy adapter-only duration keys,
+# which write_redpy_config() excludes from redpy_settings.cfg).
 TRIGGER_PRESET_KEYS = (
     'trigalg',
     'swin',
@@ -142,7 +149,7 @@ TRIGGER_PRESET_KEYS = (
     'oratiomax',
     'telefi',
     'teleok',
-)
+) + DURATION_PRESET_KEYS
 
 # Tag marker used to confirm an SQL EventCatalog is managed by psysmon_redpy.
 REDPY_CATALOG_MARKER = '[psysmon_redpy]'
@@ -518,6 +525,51 @@ def load_trigger_preset(filepath):
     return {k: v for k, v in raw.items() if k in TRIGGER_PRESET_KEYS}
 
 
+def resolve_duration_filter_params(pref_source=None, trigger_preset_file=None, log=None):
+    ''' Resolve the 9 psysmon_redpy duration-filter parameters with precedence:
+      1. ``DURATION_FILTER_DEFAULTS`` (all bounds 0.0 = disabled)
+      2. ``pref_source`` (``PreferencesManager`` or ``dict``)
+      3. Optional ``trigger_preset_file`` (.json from TraceDisplay)
+    '''
+    resolved = dict(DURATION_FILTER_DEFAULTS)
+    if pref_source is not None:
+        get_val = (
+            pref_source.get_value
+            if hasattr(pref_source, 'get_value')
+            else pref_source.get
+        )
+        for key in DURATION_PRESET_KEYS:
+            try:
+                val = get_val(key)
+            except Exception:
+                val = None
+            if val is not None:
+                resolved[key] = val
+
+    if trigger_preset_file and str(trigger_preset_file).strip():
+        preset_path = os.path.abspath(str(trigger_preset_file).strip())
+        if os.path.isfile(preset_path):
+            try:
+                preset_vals = load_trigger_preset(preset_path)
+                for key in DURATION_PRESET_KEYS:
+                    if key in preset_vals and preset_vals[key] is not None:
+                        resolved[key] = preset_vals[key]
+            except Exception as exc:
+                if log is not None:
+                    log.warning(
+                        "Failed reading duration params from trigger preset %s: %s",
+                        preset_path,
+                        exc,
+                    )
+        elif log is not None:
+            log.warning(
+                "Configured trigger_preset_file does not exist and will be ignored: %s",
+                preset_path,
+            )
+
+    return normalize_duration_params(resolved)
+
+
 # ---------------------------------------------------------------------------
 # REDPy settings.cfg Materialization (5-Level Merge Precedence)
 # ---------------------------------------------------------------------------
@@ -646,14 +698,27 @@ def write_redpy_config(
         preset_path = os.path.abspath(str(trigger_preset_file).strip())
         if os.path.isfile(preset_path):
             preset_vals = load_trigger_preset(preset_path)
+            cfg_applied = {}
+            adapter_only = {}
             for key, val in preset_vals.items():
-                settings[key] = _coerce_redpy_value(key, val)
-            _log.info(
-                "Applied %d trigger/QC preset overrides from %s: %s",
-                len(preset_vals),
-                preset_path,
-                ', '.join(f"{k}={preset_vals[k]}" for k in sorted(preset_vals)),
-            )
+                if key in settings:
+                    settings[key] = _coerce_redpy_value(key, val)
+                    cfg_applied[key] = settings[key]
+                else:
+                    adapter_only[key] = val
+            if cfg_applied:
+                _log.info(
+                    "Applied %d REDPy .cfg trigger/QC preset overrides from %s: %s",
+                    len(cfg_applied),
+                    preset_path,
+                    ', '.join(f"{k}={cfg_applied[k]}" for k in sorted(cfg_applied)),
+                )
+            if adapter_only:
+                _log.info(
+                    "Loaded %d psysmon_redpy duration-filter preset keys (adapter-only, omitted from .cfg): %s",
+                    len(adapter_only),
+                    ', '.join(f"{k}={adapter_only[k]}" for k in sorted(adapter_only)),
+                )
         else:
             _log.warning(
                 "Configured trigger_preset_file does not exist and will be ignored: %s",

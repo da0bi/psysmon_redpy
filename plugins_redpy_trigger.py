@@ -19,19 +19,21 @@ import os
 import numpy as np
 from obspy.core.stream import Stream
 from obspy.core.utcdatetime import UTCDateTime
-from obspy.signal.trigger import (
-    classic_sta_lta,
-    coincidence_trigger,
-    delayed_sta_lta,
-    recursive_sta_lta,
-    trigger_onset,
-)
 from scipy.fft import rfft
 from scipy.stats import kurtosis
 
 import psysmon
 import psysmon.core.preferences_manager as preferences_manager
 from psysmon.core.plugins import ViewPlugin
+from psysmon_redpy.redpy_duration import (
+    analyze_channel_trigger_onsets,
+    compute_obspy_cft,
+    evaluate_network_envelope_duration,
+    has_active_envelope_filter,
+    normalize_duration_params,
+    run_coincidence_trigger_with_duration_filters,
+    validate_duration_bounds,
+)
 from psysmon_redpy.redpy_utils import (
     TRIGGER_PRESET_KEYS,
     normalize_location,
@@ -114,25 +116,7 @@ def _unmask_and_prepare_stream(
 
 def compute_redpy_cft(trace, trigalg='classicstalta', swin=0.7, lwin=8.0):
     ''' Compute the exact ObsPy STA/LTA characteristic function used by REDPy. '''
-    data = trace.data
-    if isinstance(data, np.ma.MaskedArray):
-        data = np.ma.filled(data, 0.0)
-    data = np.asarray(data, dtype=np.float64)
-    df = float(trace.stats.sampling_rate)
-    nsta = max(1, int(round(float(swin) * df)))
-    nlta = max(nsta + 1, int(round(float(lwin) * df)))
-
-    if len(data) <= nlta:
-        return np.zeros(len(data), dtype=np.float64)
-
-    alg = str(trigalg).strip().lower()
-    if alg == 'recstalta':
-        cft = recursive_sta_lta(data, nsta, nlta)
-    elif alg == 'delayedstalta':
-        cft = delayed_sta_lta(data, nsta, nlta)
-    else:
-        cft = classic_sta_lta(data, nsta, nlta)
-    return np.nan_to_num(cft, nan=0.0, posinf=0.0, neginf=0.0)
+    return compute_obspy_cft(trace, trigalg=trigalg, swin=swin, lwin=lwin)
 
 
 def _gap_check_triggers(triggers, stream, winlen, samprate, nstac):
@@ -346,13 +330,16 @@ def _detect_duplicate_traces(stream):
 
 
 def compute_network_triggers_and_qc(stream, params):
-    ''' Compute per-channel STA/LTA CFs, single-channel trigger intervals,
-    network coincidence triggers (``nstac``), gap checks, duplicate pruning,
+    ''' Compute per-channel STA/LTA CFs, single-channel trigger intervals
+    (accepted and duration-rejected), network coincidence triggers (``nstac``),
+    gap checks, duplicate pruning, optional physical envelope-duration filtering,
     and optional REDPy QC classifications across all traces in ``stream``.
     '''
     result = {
         'per_channel_cft': {},
         'per_channel_onsets': {},
+        'per_channel_rejected_short': {},
+        'per_channel_rejected_long': {},
         'network_triggers': [],
         'warnings': [],
     }
@@ -390,32 +377,62 @@ def compute_network_triggers_and_qc(stream, params):
     winlen = int(params.get('winlen', 1024))
     enforce_edge = bool(params.get('enforce_edge_margin', False))
     eval_qc = bool(params.get('show_qc_classification', True))
+    dur_params = normalize_duration_params(params)
+    eval_env = has_active_envelope_filter(dur_params)
 
-    # 1. Per-channel CFs and single-channel onsets
+    # Validate duration bounds and trigon >= trigoff
+    result['warnings'].extend(
+        validate_duration_bounds(
+            dur_params, trigon=trigon, trigoff=trigoff, log=logger
+        )
+    )
+
+    # 1. Single-pass per-channel CFs & Layer 1 STA/LTA trigger-length analysis
+    masked_cft_stream = Stream()
     for tr in work:
-        cft = compute_redpy_cft(tr, trigalg=trigalg, swin=swin, lwin=lwin)
-        times = tr.stats.starttime.timestamp + np.arange(len(cft), dtype=np.float64) / float(tr.stats.sampling_rate)
-        on_off = trigger_onset(cft, trigon, trigoff)
-        intervals = []
-        for s_idx, e_idx in on_off:
-            t_on = tr.stats.starttime.timestamp + s_idx / float(tr.stats.sampling_rate)
-            t_off = tr.stats.starttime.timestamp + e_idx / float(tr.stats.sampling_rate)
-            intervals.append((t_on, t_off))
-        key = (tr.stats.network, tr.stats.station, normalize_location(tr.stats.location), tr.stats.channel)
+        cft = compute_obspy_cft(tr, trigalg=trigalg, swin=swin, lwin=lwin)
+        fs = float(tr.stats.sampling_rate)
+        t0_ts = float(tr.stats.starttime.timestamp)
+        times = t0_ts + np.arange(len(cft), dtype=np.float64) / fs
+        acc, rej_s, rej_l, masked_cft = analyze_channel_trigger_onsets(
+            cft,
+            fs=fs,
+            starttime_ts=t0_ts,
+            trigon=trigon,
+            trigoff=trigoff,
+            min_trigger_length=dur_params['min_trigger_length'],
+            max_trigger_length=dur_params['max_trigger_length'],
+            delete_long_trigger=dur_params['delete_long_trigger'],
+        )
+        key = (
+            tr.stats.network,
+            tr.stats.station,
+            normalize_location(tr.stats.location),
+            tr.stats.channel,
+        )
         result['per_channel_cft'][key] = (times, cft)
-        result['per_channel_onsets'][key] = intervals
+        result['per_channel_onsets'][key] = acc
+        result['per_channel_rejected_short'][key] = rej_s
+        result['per_channel_rejected_long'][key] = rej_l
 
-    # 2. Network coincidence trigger (computed ONCE across all displayed traces)
+        cft_tr = tr.copy()
+        cft_tr.data = masked_cft
+        masked_cft_stream.append(cft_tr)
+
+    # 2. Network coincidence trigger (reusing single-pass masked CFs)
     try:
-        triggers = coincidence_trigger(
-            trigalg,
-            trigon,
-            trigoff,
-            work.copy(),
-            nstac,
-            sta=swin,
-            lta=lwin,
-            details=True,
+        triggers, _st_stats = run_coincidence_trigger_with_duration_filters(
+            work,
+            trigalg=trigalg,
+            trigon=trigon,
+            trigoff=trigoff,
+            nstac=nstac,
+            swin=swin,
+            lwin=lwin,
+            min_trigger_length=dur_params['min_trigger_length'],
+            max_trigger_length=dur_params['max_trigger_length'],
+            delete_long_trigger=dur_params['delete_long_trigger'],
+            precomputed_cft_stream=masked_cft_stream,
         )
     except Exception as exc:
         logger.warning("RedpyTriggerView: coincidence_trigger failed: %s", exc)
@@ -436,8 +453,8 @@ def compute_network_triggers_and_qc(stream, params):
     mintrig = 0.75 * winlen / samprate
     triggers = _remove_duplicate_triggers(triggers, mintrig)
 
-    # 3. Optional REDPy Junk / Teleseism QC classification per coincident trigger
-    # Align all traces to common padded span for QC window extraction
+    # 3. Layer 2 physical envelope-duration filter + optional REDPy Junk / Teleseism QC
+    # Align all traces to common padded span for REDPy QC window extraction
     if eval_qc and triggers:
         t0 = min(tr.stats.starttime for tr in work)
         t1 = max(tr.stats.endtime for tr in work)
@@ -452,6 +469,7 @@ def compute_network_triggers_and_qc(stream, params):
             'coincidence_sum': int(trig.get('coincidence_sum', nstac)),
             'trace_ids': list(trig.get('trace_ids', [])),
             'status': 'accept',
+            'env_duration_sec': float('nan'),
             'mean_fi': float('nan'),
             'max_k_data': float('nan'),
             'max_k_freq': float('nan'),
@@ -459,7 +477,20 @@ def compute_network_triggers_and_qc(stream, params):
             'win_start': float(trig['time'].timestamp) - 0.1 * winlen / samprate,
             'win_end': float(trig['time'].timestamp) + 0.9 * winlen / samprate,
         }
-        if eval_qc and qc_stream is not None:
+        # Layer 2 runs independently of show_qc_classification whenever bounds > 0
+        if eval_env:
+            env_info = evaluate_network_envelope_duration(
+                trig_time=trig['time'],
+                trace_ids=entry['trace_ids'],
+                stream=work,
+                params=dur_params,
+                swin=swin,
+            )
+            entry['env_duration_sec'] = env_info['median_duration_sec']
+            if env_info['status'] in ('short_env', 'long_env'):
+                entry['status'] = env_info['status']
+
+        if entry['status'] == 'accept' and eval_qc and qc_stream is not None:
             qc_info = _evaluate_trigger_qc(trig['time'], qc_stream, params)
             entry.update(qc_info)
         result['network_triggers'].append(entry)
@@ -497,6 +528,20 @@ def decimate_minmax_for_plot(times, values, max_points=100000):
             out_t[2 * i + 1], out_v[2 * i + 1] = times[i_min], values[i_min]
 
     return out_t, out_v
+
+
+def _cull_viewport_spans(spans, x_limits, max_spans=2000):
+    ''' Filter interval spans to visible viewport and cap count for WXAgg speed. '''
+    if not spans:
+        return []
+    if x_limits is not None and len(x_limits) == 2:
+        xl, xr = float(x_limits[0]), float(x_limits[1])
+        visible = [(a, b) for (a, b) in spans if b >= xl and a <= xr]
+    else:
+        visible = list(spans)
+    if len(visible) > max_spans:
+        return visible[:max_spans]
+    return visible
 
 
 # ---------------------------------------------------------------------------
@@ -594,6 +639,39 @@ if psysmon.wx_available:
                 value=1024,
                 limit=(64, 65536),
                 tool_tip='REDPy correlation window length in samples (defines mintrig and window preview).',
+            ))
+            trig_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='min_trigger_length',
+                label='min trigger length [s] (0=off)',
+                value=0.0,
+                limit=(0.0, 600.0),
+                increment=0.5,
+                digits=2,
+                tool_tip=(
+                    'Drop single-station STA/LTA intervals shorter than this duration [s] before\n'
+                    'network coincidence (0.0 = disabled / exact upstream REDPy behavior).'
+                ),
+            ))
+            trig_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='max_trigger_length',
+                label='max trigger length [s] (0=off)',
+                value=0.0,
+                limit=(0.0, 3600.0),
+                increment=1.0,
+                digits=2,
+                tool_tip=(
+                    'Maximum single-station STA/LTA trigger duration [s] (0.0 = disabled / exact\n'
+                    'upstream REDPy behavior). Shown as hatched red-orange spans when deleted.'
+                ),
+            ))
+            trig_group.add_item(preferences_manager.CheckBoxPrefItem(
+                name='delete_long_trigger',
+                label='delete long triggers (vs. truncate)',
+                value=True,
+                tool_tip=(
+                    'Active only when max_trigger_length > 0. Checked: delete entire long single-station\n'
+                    'trigger before coincidence sum. Unchecked: ObsPy truncate/force-release at max length.'
+                ),
             ))
 
             # Group 2: Optional REDPy Filter Preview
@@ -738,13 +816,79 @@ if psysmon.wx_available:
                 tool_tip='Discard triggers within atrig of window edges (off by default for tight zooms).',
             ))
 
-            # Group 4: Display & Actions
+            # Group 4: Envelope Duration Filter (collapsible FoldPanel section)
+            env_group = pref_page.add_group('Envelope Duration')
+            env_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='env_min_duration',
+                label='min envelope dur [s] (0=off)',
+                value=0.0,
+                limit=(0.0, 600.0),
+                increment=0.5,
+                digits=2,
+                tool_tip=(
+                    'Reject network triggers whose median physical waveform envelope duration\n'
+                    'D_env < env_min_duration [s] (0.0 = disabled). Shown as cyan dash-dot line.'
+                ),
+            ))
+            env_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='env_max_duration',
+                label='max envelope dur [s] (0=off)',
+                value=0.0,
+                limit=(0.0, 3600.0),
+                increment=5.0,
+                digits=2,
+                tool_tip=(
+                    'Reject network triggers whose median physical waveform envelope duration\n'
+                    'D_env > env_max_duration [s] (0.0 = disabled). Shown as dark-orange dash-dot line.'
+                ),
+            ))
+            env_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='env_snr_factor',
+                label='envelope SNR threshold',
+                value=2.5,
+                limit=(1.1, 50.0),
+                increment=0.25,
+                digits=2,
+                tool_tip='Envelope amplitude multiplier above frozen pre-event noise median (E_thr = factor * E_noise).',
+            ))
+            env_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='env_smooth_sec',
+                label='envelope RMS smooth [s]',
+                value=0.25,
+                limit=(0.05, 10.0),
+                increment=0.05,
+                digits=2,
+                tool_tip='Moving-RMS smoothing window W_smooth [s]. Keep below 0.5 * env_min_duration for sharp short rejection.',
+            ))
+            env_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='env_gap_tolerance_sec',
+                label='envelope dip tol [s]',
+                value=2.0,
+                limit=(0.1, 30.0),
+                increment=0.5,
+                digits=2,
+                tool_tip='Maximum quiet dip below E_thr bridged inside an event (P-S gaps & coda troughs; never added to D_env).',
+            ))
+            env_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='env_noise_pre_sec',
+                label='pre-event noise [s]',
+                value=10.0,
+                limit=(1.0, 300.0),
+                increment=2.0,
+                digits=1,
+                tool_tip='Length of isolated pre-event noise baseline window ending max(1.0, 0.5*W_smooth) before trigger.',
+            ))
+
+            # Group 5: Display & Actions
             disp_group = pref_page.add_group('Display & Actions')
             disp_group.add_item(preferences_manager.CheckBoxPrefItem(
                 name='show_channel_triggers',
                 label='shade channel trigger spans',
                 value=True,
-                tool_tip='Highlight individual channel trigger-on/off intervals.',
+                tool_tip=(
+                    'Highlight individual channel trigger-on/off intervals: yellow=accepted,\n'
+                    'hatched slate-blue=too short, hatched red-orange=too long.'
+                ),
             ))
             disp_group.add_item(preferences_manager.CheckBoxPrefItem(
                 name='show_corr_window',
@@ -754,9 +898,9 @@ if psysmon.wx_available:
             ))
             disp_group.add_item(preferences_manager.CheckBoxPrefItem(
                 name='show_qc_labels',
-                label='show FI / kurtosis labels',
+                label='show FI / kurtosis / D labels',
                 value=False,
-                tool_tip='Annotate network triggers with compact FI / kurtosis values.',
+                tool_tip='Annotate network triggers with compact FI, kurtosis, and envelope duration (D=...s) values.',
             ))
             disp_group.add_item(preferences_manager.SingleChoicePrefItem(
                 name='y_scale',
@@ -869,6 +1013,8 @@ if psysmon.wx_available:
                 )
                 cft_pair = analysis['per_channel_cft'].get(key)
                 onsets = analysis['per_channel_onsets'].get(key, [])
+                rej_short = analysis.get('per_channel_rejected_short', {}).get(key, [])
+                rej_long = analysis.get('per_channel_rejected_long', {}).get(key, [])
 
                 for cur_view in views:
                     cur_view.plot(
@@ -876,6 +1022,9 @@ if psysmon.wx_available:
                         channel_onsets=onsets,
                         network_triggers=analysis['network_triggers'],
                         params=params,
+                        rejected_short_onsets=rej_short,
+                        rejected_long_onsets=rej_long,
+                        x_limits=(t_left, t_right),
                     )
                     cur_view.setXLimits(left=t_left, right=t_right)
                     cur_view.draw()
@@ -886,8 +1035,11 @@ if psysmon.wx_available:
 
     class RedpyTriggerViewNode(psy_viewnode.ViewNode):
         ''' Per-channel Matplotlib view for REDPy STA/LTA CF, thresholds,
-        network coincidence triggers, QC status, and correlation window spans.
+        network coincidence triggers, duration-filter status, QC status,
+        and correlation window spans.
         '''
+
+        MAX_SPANS_PER_CATEGORY = 2000
 
         def __init__(self, parent=None, id=wx.ID_ANY, parent_viewport=None, name=None, **kwargs):
             psy_viewnode.ViewNode.__init__(
@@ -912,7 +1064,16 @@ if psysmon.wx_available:
                     pass
             self._dynamic_artists = []
 
-        def plot(self, cft_pair, channel_onsets, network_triggers, params):
+        def plot(
+            self,
+            cft_pair,
+            channel_onsets,
+            network_triggers,
+            params,
+            rejected_short_onsets=None,
+            rejected_long_onsets=None,
+            x_limits=None,
+        ):
             ''' Render CF curve, thresholds, per-channel triggers, and network markers. '''
             self._clear_dynamic_artists()
 
@@ -955,24 +1116,55 @@ if psysmon.wx_available:
             else:
                 self.trigoff_line.set_ydata([trigoff, trigoff])
 
-            # Per-channel trigger spans
+            # Per-channel trigger spans (viewport-culled & capped for WXAgg speed)
+            max_spans = RedpyTriggerViewNode.MAX_SPANS_PER_CATEGORY
             if show_chan_trigs:
-                for t_on, t_off in channel_onsets:
+                for t_on, t_off in _cull_viewport_spans(channel_onsets, x_limits, max_spans):
                     span = self.axes.axvspan(t_on, t_off, color='#ffd966', alpha=0.22)
                     self._dynamic_artists.append(span)
+                for t_on, t_off in _cull_viewport_spans(rejected_short_onsets, x_limits, max_spans):
+                    span = self.axes.axvspan(
+                        t_on,
+                        t_off,
+                        facecolor='#7570b3',
+                        edgecolor='#7570b3',
+                        alpha=0.14,
+                        hatch='\\\\\\',
+                        linewidth=0.5,
+                    )
+                    self._dynamic_artists.append(span)
+                for t_on, t_off in _cull_viewport_spans(rejected_long_onsets, x_limits, max_spans):
+                    span = self.axes.axvspan(
+                        t_on,
+                        t_off,
+                        facecolor='#d95f02',
+                        edgecolor='#d95f02',
+                        alpha=0.16,
+                        hatch='///',
+                        linewidth=0.5,
+                    )
+                    self._dynamic_artists.append(span)
 
-            # Network coincidence triggers color-coded by QC status
+            # Network coincidence triggers color-coded by duration & QC status
             status_style = {
                 'accept': ('#2ca02c', '-', 1.3),
                 'junk': ('#d62728', '--', 1.1),
                 'tele': ('#9467bd', '--', 1.1),
                 'both': ('#8c564b', ':', 1.1),
+                'short_env': ('#17becf', '-.', 1.2),
+                'long_env': ('#e6550d', '-.', 1.2),
             }
             for trig in network_triggers:
+                ts = float(trig['timestamp'])
+                if x_limits is not None and len(x_limits) == 2:
+                    xl, xr = float(x_limits[0]), float(x_limits[1])
+                    if trig.get('win_end', ts) < xl or trig.get('win_start', ts) > xr:
+                        continue
+
                 status = trig.get('status', 'accept')
                 color, ls, lw = status_style.get(status, ('#2ca02c', '-', 1.2))
                 vline = self.axes.axvline(
-                    x=trig['timestamp'], color=color, linestyle=ls, linewidth=lw, alpha=0.9
+                    x=ts, color=color, linestyle=ls, linewidth=lw, alpha=0.9
                 )
                 self._dynamic_artists.append(vline)
 
@@ -985,13 +1177,16 @@ if psysmon.wx_available:
                 if show_labels:
                     fi_v = trig.get('mean_fi', float('nan'))
                     kd_v = trig.get('max_k_data', float('nan'))
+                    dur_v = trig.get('env_duration_sec', float('nan'))
                     lbl = f"{status.upper()}"
                     if np.isfinite(fi_v):
                         lbl += f" FI={fi_v:.2f}"
                     if np.isfinite(kd_v):
                         lbl += f" K={kd_v:.0f}"
+                    if np.isfinite(dur_v):
+                        lbl += f" D={dur_v:.1f}s"
                     txt = self.axes.text(
-                        trig['timestamp'],
+                        ts,
                         max_y * 0.92,
                         lbl,
                         color=color,

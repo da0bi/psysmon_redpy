@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.1] - 2026-12-03
+
+### Added
+- **Shared Two-Layer Event Duration Filtering Engine (`redpy_duration.py`)**:
+  - Pure NumPy / ObsPy module (zero top-level `redpy`, `wx`, or `matplotlib.pyplot` imports) shared identically between `RedpyTriggerView` (`TraceDisplay`) and `PsysmonWaveformAdapter` / `RedpyDetectorNode`.
+  - **Layer 1 — Single-Station STA/LTA Trigger Length (Pre-Coincidence)**:
+    - `min_trigger_length` (`0.0` s = off): drops brief marginal STA/LTA intervals `(t_off - t_on) < min_trigger_length` before network coincidence sum, with right-censoring protection so valid unclosed triggers at the trace end are never falsely rejected.
+    - `max_trigger_length` (`0.0` s = off) & `delete_long_trigger` (`True`): masks entire sustained long single-station intervals exceeding `max_trigger_length` directly on the CF before coincidence summation (eliminating ObsPy `trigger_onset(..., max_len_delete=True)`'s `of=1e99` drop of valid unclosed right-edge triggers), or uses ObsPy truncate/force-release mode when `delete_long_trigger=False`.
+    - Exact ObsPy `int(swin * fs)` / `int(lwin * fs)` sample-count parity, `np.nan_to_num` safety, and defensive `trigon < trigoff` / inverted-bounds validation (`validate_duration_bounds`).
+  - **Layer 2 — Physical Envelope-Duration Filter (Post-Coincidence, Frozen Pre-Event Baseline)**:
+    - `env_min_duration` (`0.0` s = off), `env_max_duration` (`0.0` s = off), `env_snr_factor` (`2.5`), `env_smooth_sec` (`0.25` s), `env_gap_tolerance_sec` (`2.0` s), and `env_noise_pre_sec` (`10.0` s).
+    - Computes an isolated pre-event moving-RMS noise baseline ending `max(1.0, 0.5 * env_smooth_sec)` before trigger onset (zero backward onset bleed even for wide smoothing), excludes zero-filled gaps, removes pre-event median DC offset & normalizes by robust pre-event scale before squaring (`float64` prefix-sum clamped `>= 0.0`, safe against raw DC offsets and `1e9` glitches), bridges internal P–S / coda dips `<= env_gap_tolerance_sec` while tracking exact `last_above_idx` (never inflating reported duration by `+env_gap_tolerance_sec`), evaluates median duration across valid triggering channels via normalized `(net, sta, loc, cha)` matching, and protects right-censored edge events from false `short_env` rejection.
+- **Non-Invasive `PsysmonWaveformAdapter` Duration Integration (`redpy_adapter.py`)**:
+  - Delegates bit-for-bit to upstream `Waveform.get_triggers()` when all 4 duration bounds are `0.0` or `force=True` (`catfill` / `bothfill` forced triggers).
+  - Factored shared `_build_window_stream()` for symmetric boundary look-back/look-ahead tail extraction with identical bandpass/decimation and `station_offsets` when a trigger lies near an `nsec` sub-window edge.
+  - Added `reset_window_stats()` and accumulating `window_duration_stats` counters across multi-`nsec` sub-windows (`stalta_rejected_short`, `stalta_rejected_long`, `env_rejected_short`, `env_rejected_long`), preserved cleanly in `__deepcopy__()`.
+- **`RedpyDetectorNode` UI, Dynamic Buffers & Config Hygiene (`redpy_detector.py`, `redpy_utils.py`)**:
+  - Exposed the 3 Layer 1 controls in Tab 2 (`STA/LTA Coincidence Trigger`) and 6 Layer 2 controls in Tab 3 (`Envelope Duration Filter`), dynamically expanding `pre_stream_length` / `post_stream_length` (capped at `600 s`, honoring `trigger_preset_file`) when envelope filtering is active.
+  - Extended `TRIGGER_PRESET_KEYS` with all 9 duration keys and added `resolve_duration_filter_params()`, while strictly filtering `write_redpy_config()` Level 4 (`if key in settings:`) so adapter-only duration keys are **never** written into `redpy_settings.cfg` (100% upstream REDPy v1.2.0 compatibility).
+  - Logs compact accumulated duration-rejection counts in per-window `[REDPy]` summaries when non-zero.
+- **Interactive `TraceDisplay` Duration Visualization & Single-Pass Speedup (`plugins_redpy_trigger.py`)**:
+  - Added the 3 Layer 1 controls in Group 1 (`REDPy Trigger`) and a dedicated collapsible FoldPanel group **`Envelope Duration`** (6 controls) between `Quality Control` and `Display & Actions`.
+  - Refactored `compute_network_triggers_and_qc()` to compute per-channel STA/LTA CFs once and reuse them in `coincidence_trigger(None, ...)` (~2× faster), running Layer 2 independently of `show_qc_classification`.
+  - Added viewport-culled (`MAX_SPANS_PER_CATEGORY = 2000`) hatched single-channel spans (`\\\` slate-blue for short, `///` red-orange for long), cyan (`short_env`) / dark-orange (`long_env`) dash-dot network markers, and `D=<sec>s` duration readouts when `show FI / kurtosis / D labels` is enabled.
+- **Documentation & Expanded Verification**:
+  - Updated `REDPy_psysmon_guide.md` and `HANDOFF.md` with all 9 new duration parameters, `TraceDisplay` visual legend, Layer 1 vs. Layer 2 tuning guidance, and swarm baseline recommendations.
+  - Expanded automated integration test suite in `tests/test_integration.py` from 21 to 23 tests (`test_22_stalta_min_max_trigger_length`, `test_23_envelope_duration_filter_and_preset_roundtrip`).
+
+---
+
 ## [0.2.0] - 2026-11-26
 
 ### Added

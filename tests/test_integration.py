@@ -279,7 +279,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
                 self.assertIn('SeisMIC Interferometry', pkg_mgr.packages)
 
             redpy_pkg = pkg_mgr.packages['REDPy Repeating Earthquakes']
-            self.assertEqual(redpy_pkg.version, '0.2.0')
+            self.assertEqual(redpy_pkg.version, '0.2.1')
 
             node_names = {cls.__name__ for cls in redpy_pkg.collectionNodeTemplates.values()}
             self.assertEqual(
@@ -2014,6 +2014,586 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+        )
+        self.assertEqual(res.stdout.strip(), '', f"Upstream REDPy modified: {res.stdout}")
+
+    # ------------------------------------------------------------------
+    # Test 22: Layer 1 STA/LTA Min/Max Trigger Length & Tail-Leak Fix
+    # ------------------------------------------------------------------
+    def test_22_stalta_min_max_trigger_length(self):
+        from obspy.signal.trigger import coincidence_trigger, trigger_onset
+        from redpy.detector import Detector
+
+        import psysmon_redpy.plugins_redpy_trigger as trig_mod
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_duration import (
+            analyze_channel_trigger_onsets,
+            run_coincidence_trigger_with_duration_filters,
+            validate_duration_bounds,
+        )
+
+        # 1. Oscillating 12 s sustained CF [5.0 s, 17.0 s] + normal 1.5 s trigger [22.0 s, 23.5 s]
+        #    + valid unclosed right-edge trigger [29.0 s, 30.0 s] (1.0 s < max_trigger_length=5.0 s).
+        #    Verify analyze_channel_trigger_onsets cleanly masks the ENTIRE 12 s oscillating
+        #    span (zero leaked tail triggers), records the full span in rejected_long, and
+        #    preserves both valid triggers identically to ObsPy!
+        fs = 100.0
+        n_osc = int(30.0 * fs)
+        cft_osc = np.full(n_osc, 0.5, dtype=np.float64)
+        t_idx = np.arange(n_osc) / fs
+        in_long = (t_idx >= 5.0) & (t_idx <= 17.0)
+        cft_osc[in_long] = 2.95 + 0.85 * np.sin(2.0 * np.pi * 0.5 * (t_idx[in_long] - 5.0))
+        cft_osc[int(22.0 * fs):int(23.5 * fs)] = 3.6
+        cft_osc[int(29.0 * fs):] = 3.6  # valid 1.0 s unclosed right-edge trigger
+
+        acc, rej_s, rej_l, masked_cft = analyze_channel_trigger_onsets(
+            cft_osc, fs=fs, starttime_ts=1000.0, trigon=3.0, trigoff=2.0,
+            min_trigger_length=0.0, max_trigger_length=5.0, delete_long_trigger=True,
+        )
+        self.assertEqual(len(acc), 2, "Must preserve both normal t=22s and valid right-edge t=29s triggers")
+        self.assertAlmostEqual(acc[0][0], 1022.0, delta=0.05)
+        self.assertAlmostEqual(acc[1][0], 1029.0, delta=0.05)
+        self.assertEqual(len(rej_s), 0)
+        self.assertEqual(len(rej_l), 1)
+        self.assertGreater(rej_l[0][1] - rej_l[0][0], 11.5)
+        self.assertEqual(len(trigger_onset(masked_cft, 3.0, 2.0)), 2)
+
+        # Verify truncate mode (delete_long_trigger=False) truncates long span to <= 5.0 s
+        acc_trunc, rej_s_t, rej_l_t, _ = analyze_channel_trigger_onsets(
+            cft_osc, fs=fs, starttime_ts=1000.0, trigon=3.0, trigoff=2.0,
+            min_trigger_length=0.0, max_trigger_length=5.0, delete_long_trigger=False,
+        )
+        self.assertGreaterEqual(len(acc_trunc), 3)
+        self.assertEqual(len(rej_l_t), 0)
+        self.assertLessEqual(acc_trunc[0][1] - acc_trunc[0][0], 5.02)
+
+        # 2. Short marginal poke + normal trigger + right-censored unclosed edge trigger
+        cft_edge = np.full(int(50.0 * fs), 0.5, dtype=np.float64)
+        cft_edge[int(10.0 * fs):int(10.35 * fs)] = 3.5   # 0.35 s short poke -> reject_short
+        cft_edge[int(25.0 * fs):int(27.0 * fs)] = 3.5    # 2.0 s normal -> accept
+        cft_edge[int(49.7 * fs):] = 3.5                  # 0.3 s unclosed at right edge -> preserve!
+        acc_e, rej_se, rej_le, masked_e = analyze_channel_trigger_onsets(
+            cft_edge, fs=fs, starttime_ts=2000.0, trigon=3.0, trigoff=2.0,
+            min_trigger_length=0.8, max_trigger_length=0.0, delete_long_trigger=True,
+        )
+        self.assertEqual(len(rej_se), 1)
+        self.assertEqual(len(rej_le), 0)
+        self.assertEqual(len(acc_e), 2, "Normal trigger + right-censored edge trigger must both be preserved")
+        self.assertAlmostEqual(acc_e[0][0], 2025.0, delta=0.05)
+        self.assertAlmostEqual(acc_e[1][0], 2049.7, delta=0.05)
+
+        # 3. Defensive bounds validation guards (trigon < trigoff, inverted bounds, smooth >= min)
+        warns = validate_duration_bounds(
+            {
+                'min_trigger_length': 5.0,
+                'max_trigger_length': 2.0,
+                'env_min_duration': 0.5,
+                'env_max_duration': 0.2,
+                'env_smooth_sec': 0.6,
+            },
+            trigon=1.5,
+            trigoff=2.5,
+        )
+        self.assertGreaterEqual(len(warns), 4)
+        acc_inv, _, _, _ = analyze_channel_trigger_onsets(
+            cft_edge, fs=fs, starttime_ts=2000.0, trigon=1.5, trigoff=2.5,
+        )
+        self.assertEqual(acc_inv, [])
+
+        # 4. Multi-station synthetic stream: brief poke + 3 repeating quakes + long ramping burst
+        #    Test TraceDisplay parity (0.0=off vs active) AND live RedpyDetectorNode multi-nsec run
+        stations = ('STA1', 'STA2', 'STA3')
+        t0 = UTCDateTime('2025-12-01T00:00:00')
+        t1 = t0 + 540.0
+        rng = np.random.default_rng(2201)
+        st = _build_synthetic_stream(
+            t0 - 30.0,
+            duration=600.0,
+            sr=100.0,
+            stations=stations,
+            family1_offsets=(90.0, 270.0, 450.0),  # 3 repeating normal quakes across 3 nsec chunks
+            noise_std=1.2,
+            seed=2202,
+        )
+        # Inject brief marginal poke at t0 + 145 s (offset 175 s from stream start):
+        # just strong enough to cross trigon=2.5 briefly (< 0.4 s)
+        t_poke_rel = 175.0
+        tp = np.arange(int(0.25 * 100)) / 100.0
+        poke_sig = 9.0 * np.sin(2.0 * np.pi * 6.0 * tp) * np.hanning(len(tp))
+        for tr in st:
+            i0 = int(round(t_poke_rel * 100))
+            tr.data[i0:i0 + len(poke_sig)] += poke_sig
+
+        # Inject long exponentially ramping sustained-CF signal at t0 + 325 s (offset 355 s):
+        # exponential growth keeps classic STA/LTA > trigoff continuously for > 8 s!
+        t_long_rel = 355.0
+        tl = np.arange(int(12.0 * 100)) / 100.0
+        long_sig = (8.0 * np.exp(0.32 * tl)) * np.sin(2.0 * np.pi * 5.0 * tl)
+        for tr in st:
+            i0 = int(round(t_long_rel * 100))
+            tr.data[i0:i0 + len(long_sig)] += long_sig + rng.normal(0.0, 0.2, len(long_sig))
+
+        # 4a. Disabled (0.0) exact parity with ObsPy coincidence_trigger
+        base_params = {
+            'apply_redpy_bandpass': False,
+            'trigalg': 'classicstalta',
+            'swin': 0.5,
+            'lwin': 6.0,
+            'trigon': 2.5,
+            'trigoff': 1.5,
+            'nstac': 2,
+            'winlen': 256,
+            'show_qc_classification': False,
+            'min_trigger_length': 0.0,
+            'max_trigger_length': 0.0,
+            'delete_long_trigger': True,
+        }
+        res_off = trig_mod.compute_network_triggers_and_qc(st, base_params)
+        raw_coin = coincidence_trigger(
+            'classicstalta', 2.5, 1.5, st.copy(), 2, sta=0.5, lta=6.0, details=True
+        )
+        self.assertGreaterEqual(len(res_off['network_triggers']), 4)
+        self.assertEqual(
+            sum(len(v) for v in res_off['per_channel_rejected_short'].values()), 0
+        )
+        self.assertEqual(
+            sum(len(v) for v in res_off['per_channel_rejected_long'].values()), 0
+        )
+        # Verify disabled helper fast-path matches raw ObsPy triggers identically
+        fast_trigs, fast_stats = run_coincidence_trigger_with_duration_filters(
+            st, 'classicstalta', 2.5, 1.5, 2, 0.5, 6.0,
+            min_trigger_length=0.0, max_trigger_length=0.0, delete_long_trigger=True,
+        )
+        self.assertEqual(len(fast_trigs), len(raw_coin))
+        self.assertEqual(fast_stats['stalta_rejected_short'], 0)
+        self.assertEqual(fast_stats['stalta_rejected_long'], 0)
+
+        # 4b. Active Layer 1 filters reject BOTH the brief poke and the long ramping burst
+        l1_params = dict(base_params)
+        l1_params['min_trigger_length'] = 0.6
+        l1_params['max_trigger_length'] = 4.5
+        l1_params['delete_long_trigger'] = True
+        res_l1 = trig_mod.compute_network_triggers_and_qc(st, l1_params)
+        self.assertGreater(
+            sum(len(v) for v in res_l1['per_channel_rejected_short'].values()), 0,
+            "Expected brief poke to be recorded in per_channel_rejected_short",
+        )
+        self.assertGreater(
+            sum(len(v) for v in res_l1['per_channel_rejected_long'].values()), 0,
+            "Expected long ramping burst to be recorded in per_channel_rejected_long",
+        )
+        # Only the 3 repeating earthquakes should remain in network_triggers
+        self.assertEqual(len(res_l1['network_triggers']), 3)
+        for trig in res_l1['network_triggers']:
+            self.assertGreater(abs(trig['time'] - (t0 + 145.0)), 10.0)
+            self.assertGreater(abs(trig['time'] - (t0 + 325.0)), 15.0)
+
+        # 4c. Live RedpyDetectorNode backfill with nsec=180 (3 sub-windows) verifying
+        #     accumulated window_duration_stats across sub-windows!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            channels = _make_mock_channels(stations)
+            det_node = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                det_node,
+                groupname='l1_dur',
+                swin=0.5,
+                lwin=6.0,
+                trigon=2.5,
+                trigoff=1.5,
+                nstac=2,
+                ncor=2,
+                nsec=180,  # 540 s / 180 s = 3 sub-windows -> exercises stats accumulation!
+                skip_redpy_filter=True,
+                generate_outputs=False,
+                export_result_bag=False,
+            )
+            det_node.pref_manager.set_value('min_trigger_length', 0.6)
+            det_node.pref_manager.set_value('max_trigger_length', 4.5)
+            det_node.pref_manager.set_value('delete_long_trigger', True)
+
+            det_node.initialize()
+            det_node.execute(stream=st, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+            acc_stats = dict(det_node._adapter.window_duration_stats)
+            cfg_path = det_node._cfg_path
+            det_node.cleanup()
+
+            # Both sub-window-separated rejections (poke in sub-window 1, long in sub-window 2)
+            # must be accumulated in window_duration_stats!
+            self.assertGreater(acc_stats['stalta_rejected_short'], 0)
+            self.assertGreater(acc_stats['stalta_rejected_long'], 0)
+
+            det = Detector(configfile=cfg_path, verbose=False, opened=True)
+            try:
+                self.assertEqual(len(det), 1, "Only the 3 repeating quakes should form 1 family")
+                self.assertEqual(len(det.get('ttable')), 3, "Short poke and long burst must not enter ttable")
+            finally:
+                det.close()
+
+    # ------------------------------------------------------------------
+    # Test 23: Layer 2 Envelope Duration Filter, Edge Cases, Preset & UI
+    # ------------------------------------------------------------------
+    def test_23_envelope_duration_filter_and_preset_roundtrip(self):
+        import configparser
+        import copy
+        import json
+        import pickle
+        import subprocess
+        import matplotlib.figure as mpl_fig
+        from redpy.config import Config
+        from redpy.detector import Detector
+
+        import psysmon
+        import psysmon.core.json_util as json_util
+        import psysmon_redpy.plugins_redpy_trigger as trig_mod
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_duration import (
+            DURATION_PRESET_KEYS,
+            evaluate_network_envelope_duration,
+            measure_trace_envelope_duration,
+        )
+        from psysmon_redpy.redpy_utils import load_trigger_preset, save_trigger_preset
+
+        sr = 100.0
+        t_base = UTCDateTime('2025-12-05T00:00:00')
+
+        def _make_burst_trace(dur_total=120.0, bursts=(), noise_std=1.0, dc_offset=0.0,
+                              zero_gaps=(), glitch=None, loc='', seed=2300):
+            rng = np.random.default_rng(seed)
+            n = int(round(dur_total * sr))
+            data = rng.normal(0.0, noise_std, n)
+            for b_start, b_len, amp, freq in bursts:
+                i0 = int(round(b_start * sr))
+                i1 = min(n, int(round((b_start + b_len) * sr)))
+                if i1 > i0:
+                    tt = np.arange(i1 - i0) / sr
+                    data[i0:i1] += amp * np.sin(2.0 * np.pi * freq * tt)
+            data += dc_offset
+            for g_start, g_len in zero_gaps:
+                data[int(round(g_start * sr)):int(round((g_start + g_len) * sr))] = 0.0
+            if glitch is not None:
+                g_t, g_val = glitch
+                data[int(round(g_t * sr))] = g_val
+            return Trace(
+                data=data.astype(np.float64),
+                header={
+                    'network': 'XX', 'station': 'STA1', 'location': loc,
+                    'channel': 'EHZ', 'starttime': t_base, 'sampling_rate': sr,
+                },
+            )
+
+        # 1. Exact last_above_idx duration (4.0 s event with 0.6 s P-S dip; gap_tol=2.0 s)
+        #    Must measure ~4.0 s — NEVER inflated by +2.0 s!
+        tr_ps = _make_burst_trace(
+            bursts=[(30.0, 1.2, 25.0, 6.0), (31.8, 2.2, 25.0, 5.0)], seed=2301
+        )
+        d_ps, hit_ps = measure_trace_envelope_duration(
+            tr_ps, t_base + 30.0, env_snr_factor=2.5, env_smooth_sec=0.25,
+            env_gap_tolerance_sec=2.0, env_noise_pre_sec=10.0, search_max_sec=30.0,
+        )
+        self.assertFalse(hit_ps)
+        self.assertGreater(d_ps, 3.5)
+        self.assertLess(d_ps, 4.7, f"Duration inflated by gap_tol? Got {d_ps:.2f} s")
+
+        # 2. Raw +5000 DC offset produces identical envelope duration
+        tr_dc = _make_burst_trace(
+            bursts=[(30.0, 1.2, 25.0, 6.0), (31.8, 2.2, 25.0, 5.0)], dc_offset=5000.0, seed=2301
+        )
+        d_dc, _ = measure_trace_envelope_duration(
+            tr_dc, t_base + 30.0, env_snr_factor=2.5, env_smooth_sec=0.25,
+            env_gap_tolerance_sec=2.0, env_noise_pre_sec=10.0, search_max_sec=30.0,
+        )
+        self.assertAlmostEqual(d_dc, d_ps, delta=0.15)
+
+        # 3. Huge 1e9 pre-event telemetry glitch produces zero NaN/Inf and accurate duration
+        tr_gl = _make_burst_trace(
+            bursts=[(30.0, 4.0, 25.0, 6.0)], glitch=(24.0, 1e9), seed=2302
+        )
+        d_gl, _ = measure_trace_envelope_duration(
+            tr_gl, t_base + 30.0, env_snr_factor=2.5, env_smooth_sec=0.25,
+            env_gap_tolerance_sec=2.0, env_noise_pre_sec=10.0, search_max_sec=30.0,
+        )
+        self.assertTrue(np.isfinite(d_gl))
+        self.assertGreater(d_gl, 3.5)
+        self.assertLess(d_gl, 4.7)
+
+        # 4. Zero-filled pre-event gap exclusion & all-zero baseline graceful NaN
+        tr_gap = _make_burst_trace(
+            bursts=[(30.0, 4.0, 25.0, 6.0)], zero_gaps=[(22.0, 4.0)], seed=2303
+        )
+        d_gap, _ = measure_trace_envelope_duration(
+            tr_gap, t_base + 30.0, env_snr_factor=2.5, env_smooth_sec=0.25,
+            env_gap_tolerance_sec=2.0, env_noise_pre_sec=10.0, search_max_sec=30.0,
+        )
+        self.assertTrue(np.isfinite(d_gap))
+        self.assertGreater(d_gap, 3.5)
+
+        tr_zero_pre = _make_burst_trace(
+            bursts=[(30.0, 4.0, 25.0, 6.0)], zero_gaps=[(0.0, 29.5)], seed=2304
+        )
+        d_zp, _ = measure_trace_envelope_duration(
+            tr_zero_pre, t_base + 30.0, env_snr_factor=2.5, env_smooth_sec=0.25,
+            env_gap_tolerance_sec=2.0, env_noise_pre_sec=10.0, search_max_sec=30.0,
+        )
+        self.assertTrue(np.isnan(d_zp))
+
+        # 5. Wide env_smooth_sec=4.0 s isolated pre-event baseline prevents backward bleed
+        tr_wide = _make_burst_trace(
+            bursts=[(30.0, 6.0, 2000.0, 6.0)], seed=2305
+        )
+        d_wide, _ = measure_trace_envelope_duration(
+            tr_wide, t_base + 30.0, env_snr_factor=2.5, env_smooth_sec=4.0,
+            env_gap_tolerance_sec=2.0, env_noise_pre_sec=10.0, search_max_sec=30.0,
+        )
+        self.assertTrue(np.isfinite(d_wide))
+        self.assertGreater(d_wide, 5.5)
+
+        # 6. Right-censored trace-end protection + normalized NSLC ('--' vs '')
+        tr_rc_short = _make_burst_trace(dur_total=31.0, bursts=[(30.0, 1.0, 25.0, 6.0)], loc='', seed=2306)
+        res_rc = evaluate_network_envelope_duration(
+            trig_time=t_base + 30.0,
+            trace_ids=['XX.STA1.--.EHZ'],  # tests '--' <-> '' NSLC normalization!
+            stream=Stream([tr_rc_short]),
+            params={'env_min_duration': 3.0, 'env_max_duration': 12.0},
+        )
+        self.assertTrue(res_rc['right_censored'])
+        self.assertEqual(res_rc['status'], 'ok', "Right-censored event must NOT be rejected as short_env")
+
+        tr_rc_long = _make_burst_trace(dur_total=45.0, bursts=[(30.0, 15.0, 25.0, 6.0)], loc='', seed=2307)
+        res_rc_l = evaluate_network_envelope_duration(
+            trig_time=t_base + 30.0,
+            trace_ids=['XX.STA1.--.EHZ'],
+            stream=Stream([tr_rc_long]),
+            params={'env_min_duration': 1.0, 'env_max_duration': 10.0},
+        )
+        self.assertEqual(res_rc_l['status'], 'long_env', "Right-censored event > env_max must still reject as long_env")
+
+        # 7. Multi-station synthetic stream: ultra-short 0.15 s click, 3 repeating 4.0 s quakes
+        #    (with 0.6 s P-S dip), and 25 s steady tremor (where LTA adapts early!) starting near
+        #    an nsec sub-window boundary to exercise boundary tail extraction!
+        stations = ('STA1', 'STA2', 'STA3')
+        t0 = UTCDateTime('2025-12-06T00:00:00')
+        t1 = t0 + 360.0  # 2 sub-windows of nsec=180 s ([0, 180], [180, 360])
+        rng_m = np.random.default_rng(2310)
+        st = _build_synthetic_stream(
+            t0 - 40.0, duration=450.0, sr=100.0, stations=stations, noise_std=1.0, seed=2311
+        )
+
+        # Build identical 4.0 s repeating quake template (0.8 s P + 0.6 s dip + 2.6 s S)
+        # with realistic sharp S onset + exponential coda so STA peaks at +1.45 s < mintrig=1.92 s!
+        t_p = np.arange(int(0.8 * sr)) / sr
+        t_s = np.arange(int(2.6 * sr)) / sr
+        s_env = (1.0 - np.exp(-t_s / 0.08)) * np.exp(-t_s / 1.1)
+        q_tmpl = np.zeros(int(4.0 * sr), dtype=np.float64)
+        q_tmpl[:len(t_p)] = 180.0 * np.sin(2.0 * np.pi * 6.0 * t_p) * np.hanning(len(t_p))
+        q_tmpl[int(1.4 * sr):int(1.4 * sr) + len(t_s)] = (
+            190.0 * np.sin(2.0 * np.pi * 4.5 * t_s) * s_env
+        )
+        # Place 3 repeating quakes at t0 + (45, 110, 260) s (stream starts at t0 - 40 s)
+        for q_off in (45.0, 110.0, 260.0):
+            for s_idx, tr in enumerate(st):
+                i0 = int(round((q_off + 40.0 + 0.03 * s_idx) * sr))
+                tr.data[i0:i0 + len(q_tmpl)] += q_tmpl
+
+        # Ultra-short 0.15 s click at t0 + 80 s (high enough to trigger STA/LTA, D_env < 0.7 s)
+        t_ck = np.arange(int(0.15 * sr)) / sr
+        click_sig = 220.0 * np.sin(2.0 * np.pi * 8.0 * t_ck) * np.hanning(len(t_ck))
+        for tr in st:
+            i0 = int(round((80.0 + 40.0) * sr))
+            tr.data[i0:i0 + len(click_sig)] += click_sig
+
+        # 25 s steady constant-amplitude tremor starting at t0 + 174 s (just 6 s before
+        # sub-window boundary t0 + 180 s! With winlen=256, atrig=7.68 s so sub-window 1
+        # stream ends at t0 + 187.68 s -> only 13.7 s after onset, forcing boundary tail extraction!)
+        t_tr = np.arange(int(25.0 * sr)) / sr
+        tremor_sig = 45.0 * np.sin(2.0 * np.pi * 5.0 * t_tr) + 20.0 * np.sin(2.0 * np.pi * 7.3 * t_tr)
+        for tr in st:
+            i0 = int(round((174.0 + 40.0) * sr))
+            tr.data[i0:i0 + len(tremor_sig)] += tremor_sig + rng_m.normal(0.0, 2.0, len(tremor_sig))
+
+        # 7a. TraceDisplay compute_network_triggers_and_qc() with show_qc_classification=False
+        #     proves Layer 2 envelope filter runs independently of show_qc_classification!
+        td_params = {
+            'apply_redpy_bandpass': False,
+            'trigalg': 'classicstalta',
+            'swin': 0.5,
+            'lwin': 6.0,
+            'trigon': 3.0,
+            'trigoff': 1.8,
+            'nstac': 2,
+            'winlen': 256,
+            'show_qc_classification': False,
+            'env_min_duration': 1.2,
+            'env_max_duration': 12.0,
+            'env_snr_factor': 2.5,
+            'env_smooth_sec': 0.25,
+            'env_gap_tolerance_sec': 2.0,
+            'env_noise_pre_sec': 10.0,
+        }
+        td_res = trig_mod.compute_network_triggers_and_qc(st, td_params)
+        statuses = [t['status'] for t in td_res['network_triggers']]
+        self.assertIn('short_env', statuses, f"Expected short_env in {statuses}")
+        self.assertIn('long_env', statuses, f"Expected long_env in {statuses}")
+        self.assertEqual(statuses.count('accept'), 3, f"Expected 3 accepted quakes, got {statuses}")
+        for t in td_res['network_triggers']:
+            self.assertTrue(np.isfinite(t['env_duration_sec']))
+            if t['status'] == 'accept':
+                self.assertGreater(t['env_duration_sec'], 3.2)
+                self.assertLess(t['env_duration_sec'], 5.0)
+            elif t['status'] == 'short_env':
+                self.assertLess(t['env_duration_sec'], 1.2)
+            elif t['status'] == 'long_env':
+                self.assertGreater(t['env_duration_sec'], 20.0)
+
+        # 7b. Headless RedpyTriggerViewNode rendering with viewport culling + 2000-patch cap
+        if psysmon.wx_available:
+            fig = mpl_fig.Figure()
+            ax = fig.add_subplot(111)
+
+            class _ProxyNode:
+                _clear_dynamic_artists = trig_mod.RedpyTriggerViewNode._clear_dynamic_artists
+                plot = trig_mod.RedpyTriggerViewNode.plot
+
+                def __init__(self, axes):
+                    self.axes = axes
+                    self.cft_line = None
+                    self.trigon_line = None
+                    self.trigoff_line = None
+                    self._dynamic_artists = []
+
+            vnode = _ProxyNode(ax)
+            # 2500 in-viewport rejected short spans + 100 off-viewport spans -> must cap at 2000!
+            many_short = [(1000.0 + i * 0.01, 1000.0 + i * 0.01 + 0.005) for i in range(2500)]
+            many_short += [(500.0 + i, 500.5 + i) for i in range(100)]
+            vnode.plot(
+                cft_pair=(np.linspace(1000.0, 1060.0, 200), np.ones(200) * 1.5),
+                channel_onsets=[(1010.0, 1012.0)],
+                network_triggers=[
+                    {'timestamp': 1010.0, 'status': 'accept', 'win_start': 1009.0, 'win_end': 1015.0,
+                     'mean_fi': 0.2, 'max_k_data': 10.0, 'env_duration_sec': 4.1},
+                    {'timestamp': 1020.0, 'status': 'short_env', 'win_start': 1019.0, 'win_end': 1025.0,
+                     'mean_fi': float('nan'), 'max_k_data': float('nan'), 'env_duration_sec': 0.3},
+                    {'timestamp': 1030.0, 'status': 'long_env', 'win_start': 1029.0, 'win_end': 1035.0,
+                     'mean_fi': float('nan'), 'max_k_data': float('nan'), 'env_duration_sec': 25.0},
+                ],
+                params={'trigon': 3.0, 'trigoff': 1.8, 'show_channel_triggers': True, 'show_qc_labels': True},
+                rejected_short_onsets=many_short,
+                rejected_long_onsets=[(1030.0, 1045.0)],
+                x_limits=(1000.0, 1060.0),
+            )
+            # 1 accepted + 2000 capped short + 1 long + 3 vlines + 1 corr span + 3 text labels = 2009
+            self.assertLessEqual(len(vnode._dynamic_artists), 2015)
+            label_texts = [t.get_text() for t in ax.texts]
+            self.assertTrue(any('D=4.1s' in txt for txt in label_texts))
+            self.assertTrue(any('SHORT_ENV' in txt and 'D=0.3s' in txt for txt in label_texts))
+            self.assertTrue(any('LONG_ENV' in txt and 'D=25.0s' in txt for txt in label_texts))
+
+        # 8. JSON Preset Round-Trip (all 9 duration keys) + Live RedpyDetectorNode Backfill +
+        #    Pure redpy_settings.cfg + Dynamic Buffers + deepcopy + Pickle/JSON Serialization
+        with tempfile.TemporaryDirectory() as tmpdir:
+            preset_path = os.path.join(tmpdir, 'duration_preset.json')
+            preset_in = {
+                'trigalg': 'classicstalta',
+                'swin': 0.5,
+                'lwin': 6.0,
+                'trigon': 3.0,
+                'trigoff': 1.8,
+                'nstac': 2,
+                'winlen': 256,
+                'samprate': 100.0,
+                'fmin': 1.0,
+                'fmax': 15.0,
+                'min_trigger_length': 0.0,
+                'max_trigger_length': 0.0,
+                'delete_long_trigger': True,
+                'env_min_duration': 1.2,
+                'env_max_duration': 12.0,
+                'env_snr_factor': 2.5,
+                'env_smooth_sec': 0.25,
+                'env_gap_tolerance_sec': 2.0,
+                'env_noise_pre_sec': 10.0,
+            }
+            save_trigger_preset(preset_path, preset_in)
+            preset_out = load_trigger_preset(preset_path)
+            for k in DURATION_PRESET_KEYS:
+                self.assertIn(k, preset_out, f"Missing duration key '{k}' after preset round-trip")
+                self.assertEqual(preset_out[k], preset_in[k])
+
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            channels = _make_mock_channels(stations)
+            det_node = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                det_node,
+                groupname='l2_env',
+                winlen=256,
+                samprate=100.0,
+                nsec=180,  # forces sub-window boundary right inside the 25 s tremor!
+                skip_redpy_filter=True,
+                generate_outputs=False,
+                export_result_bag=False,
+            )
+            # Dynamic buffer test: disabled vs preset-enabled (and large env_max_duration)
+            post_off = det_node.post_stream_length
+            det_node.pref_manager.set_value('trigger_preset_file', preset_path)
+            post_on = det_node.post_stream_length
+            self.assertGreater(post_on, post_off, "post_stream_length must expand for active envelope preset")
+
+            # Verify Pickle & pSysmon CollectionFileEncoder round-trip with new v0.2.1 PrefItems
+            det_node.pref_manager.set_value('env_min_duration', 1.2)
+            det_node.pref_manager.set_value('env_max_duration', 12.0)
+            det_node.pref_manager.set_value('env_noise_pre_sec', 10.0)
+            unpickled = pickle.loads(pickle.dumps(det_node))
+            self.assertAlmostEqual(unpickled.pref_manager.get_value('env_min_duration'), 1.2)
+            self.assertAlmostEqual(unpickled.pref_manager.get_value('env_noise_pre_sec'), 10.0)
+            encoded = json.dumps(det_node, cls=json_util.CollectionFileEncoder)
+            self.assertNotIn('MISSING CONVERTER', encoded)
+            decoded = json.loads(encoded, cls=json_util.get_collection_decoder('1.0.0'))
+            self.assertAlmostEqual(decoded.pref_manager.get_value('env_max_duration'), 12.0)
+            self.assertAlmostEqual(decoded.pref_manager.get_value('env_smooth_sec'), 0.25)
+
+            # Execute live backfill!
+            det_node.initialize()
+            det_node.execute(stream=st, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+            env_stats = dict(det_node._adapter.window_duration_stats)
+            cfg_path = det_node._cfg_path
+
+            # Verify PsysmonWaveformAdapter.__deepcopy__ preserves duration_params
+            dup_adapter = copy.deepcopy(det_node._adapter)
+            self.assertEqual(dup_adapter.duration_params['env_max_duration'], 12.0)
+            self.assertEqual(dup_adapter.window_duration_stats['env_rejected_long'], 0)
+
+            det_node.cleanup()
+
+            # Verify redpy_settings.cfg has ZERO adapter-only duration keys & parses cleanly in REDPy!
+            parser = configparser.ConfigParser()
+            parser.read(cfg_path, encoding='utf-8-sig')
+            cfg_keys = set(parser.options('Settings'))
+            for k in DURATION_PRESET_KEYS:
+                self.assertNotIn(k, cfg_keys, f"Adapter-only key '{k}' leaked into redpy_settings.cfg!")
+            rcfg = Config(cfg_path)
+            self.assertEqual(rcfg.get('nsta'), 3)
+
+            # Verify both the 0.15 s click AND the boundary-crossing 25 s tremor were rejected!
+            self.assertGreaterEqual(env_stats['env_rejected_short'], 1)
+            self.assertGreaterEqual(env_stats['env_rejected_long'], 1)
+
+            det = Detector(configfile=cfg_path, verbose=False, opened=True)
+            try:
+                self.assertEqual(len(det), 1, "Only the 3 repeating 4.0 s quakes should form 1 family")
+                self.assertEqual(len(det.get('ttable')), 3, "Short click and boundary 25 s tremor must be rejected")
+            finally:
+                det.close()
+
+        # Final hygiene check: upstream /home/db/Software/REDPy remains 100% clean
+        res = subprocess.run(
+            ['git', '-C', '/home/db/Software/REDPy', 'status', '--short'],
+            capture_output=True, text=True, check=True,
         )
         self.assertEqual(res.stdout.strip(), '', f"Upstream REDPy modified: {res.stdout}")
 

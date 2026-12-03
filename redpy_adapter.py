@@ -19,6 +19,13 @@ import time
 import numpy as np
 from obspy.core.stream import Stream
 
+from psysmon_redpy.redpy_duration import (
+    evaluate_network_envelope_duration,
+    has_active_duration_filters,
+    has_active_envelope_filter,
+    normalize_duration_params,
+    run_coincidence_trigger_with_duration_filters,
+)
 from psysmon_redpy.redpy_utils import normalize_location
 
 logger = logging.getLogger(__name__)
@@ -115,6 +122,7 @@ def create_psysmon_waveform_adapter(
     stream=None,
     event_list=None,
     skip_redpy_filter=False,
+    duration_params=None,
 ):
     ''' Factory creating a ``PsysmonWaveformAdapter(redpy.waveform.Waveform)``.
 
@@ -122,10 +130,12 @@ def create_psysmon_waveform_adapter(
     imports ``redpy``.
     '''
     import redpy.util
+    from redpy.trigger import Trigger
     from redpy.waveform import (
         Waveform,
         _append_empty,
         _filter_merge,
+        _gap_check,
         _nscl_from_trace,
         _nscl_list_from_config,
     )
@@ -133,9 +143,11 @@ def create_psysmon_waveform_adapter(
     class PsysmonWaveformAdapter(Waveform):
         ''' Zero-disk in-memory REDPy Waveform adapter fed by pSysmon streams.
 
-        Inherits ``get_triggers()``, ``_gap_check()``, and ``_check_forced()``
-        directly from ``redpy.waveform.Waveform`` while overriding ``get_data()``
-        to extract windows directly from RAM.
+        Overrides ``get_data()`` to extract windows directly from RAM, and
+        conditionally overrides ``get_triggers()`` when any psysmon_redpy
+        STA/LTA trigger-length or physical envelope-duration filter is active
+        (falling through bit-for-bit to ``super().get_triggers()`` when all
+        duration bounds are 0.0 or ``force=True``).
 
         Holds NO references to ``project`` / DB / GUI objects and implements
         ``__deepcopy__`` with a shallow reference to ``self.stream`` so
@@ -143,7 +155,22 @@ def create_psysmon_waveform_adapter(
         crashes or duplicates hundreds of MB of waveform data.
         '''
 
-        def __init__(self, stream=None, event_list=None, skip_redpy_filter=False):
+        @staticmethod
+        def _empty_duration_stats():
+            return {
+                'stalta_rejected_short': 0,
+                'stalta_rejected_long': 0,
+                'env_rejected_short': 0,
+                'env_rejected_long': 0,
+            }
+
+        def __init__(
+            self,
+            stream=None,
+            event_list=None,
+            skip_redpy_filter=False,
+            duration_params=None,
+        ):
             if event_list is not None and len(event_list) > 0:
                 self.event_list = redpy.util.to_datearray(event_list)
             else:
@@ -153,6 +180,12 @@ def create_psysmon_waveform_adapter(
             self.times = {}
             self.stream = stream
             self.skip_redpy_filter = bool(skip_redpy_filter)
+            self.duration_params = normalize_duration_params(duration_params)
+            self.window_duration_stats = self._empty_duration_stats()
+
+        def reset_window_stats(self):
+            ''' Reset accumulated per-window duration-rejection counters. '''
+            self.window_duration_stats = self._empty_duration_stats()
 
         def __deepcopy__(self, memo):
             cls = self.__class__
@@ -169,6 +202,8 @@ def create_psysmon_waveform_adapter(
             # Shallow reference avoids copying large 24h streams during expand()
             dup.stream = self.stream
             dup.skip_redpy_filter = self.skip_redpy_filter
+            dup.duration_params = dict(self.duration_params)
+            dup.window_duration_stats = self._empty_duration_stats()
             return dup
 
         def set_stream(self, stream, event_list=None):
@@ -235,15 +270,11 @@ def create_psysmon_waveform_adapter(
                     ordered = _append_empty(detector, ordered, nscl)
             return ordered
 
-        def get_data(self, detector, window_start, window_end, bypass=False):
-            ''' Extract, optionally filter/merge, align offsets, and trim a
-            waveform window directly from pSysmon's in-memory Stream.
+        def _build_window_stream(self, detector, pad_start, pad_end):
+            ''' Extract, filter/merge (or pass through), apply station offsets,
+            and trim an aligned ObsPy Stream covering ``[pad_start, pad_end]``.
             '''
-            t_get = time.time()
-            pad_start = window_start - detector.get('atrig')
-            pad_end = window_end + detector.get('atrig')
             maxdt = float(detector.get('maxdt') or 0.0)
-
             stream = self._extract_in_memory(detector, pad_start, pad_end + maxdt)
             if self.skip_redpy_filter:
                 stream = self._merge_and_order_without_filter(detector, stream)
@@ -261,10 +292,134 @@ def create_psysmon_waveform_adapter(
                 pad=True,
                 fill_value=0,
             )
+            return stream
+
+        def get_data(self, detector, window_start, window_end, bypass=False):
+            ''' Extract, optionally filter/merge, align offsets, and trim a
+            waveform window directly from pSysmon's in-memory Stream.
+            '''
+            t_get = time.time()
+            pad_start = window_start - detector.get('atrig')
+            pad_end = window_end + detector.get('atrig')
+            stream = self._build_window_stream(detector, pad_start, pad_end)
             return stream, time.time() - t_get
+
+        def get_triggers(self, detector, stream, force=False):
+            ''' Run REDPy triggering with optional Layer 1 & Layer 2 duration filters.
+
+            When ``force=True`` (forced catalog events) or all duration bounds
+            are 0.0 (disabled), delegates directly to upstream
+            ``Waveform.get_triggers()`` for bit-for-bit REDPy v1.2.0 parity.
+            '''
+            if force or not has_active_duration_filters(self.duration_params):
+                return super().get_triggers(detector, stream, force=force)
+            if stream is None or len(stream) == 0:
+                return []
+
+            starttime = stream[0].stats.starttime
+            endtime = stream[0].stats.endtime
+            atrig = float(detector.get('atrig'))
+            p = self.duration_params
+
+            # Layer 1: Single-station STA/LTA min/max trigger-length filtering
+            triggers, st_stats = run_coincidence_trigger_with_duration_filters(
+                stream,
+                trigalg=detector.get('trigalg'),
+                trigon=detector.get('trigon'),
+                trigoff=detector.get('trigoff'),
+                nstac=detector.get('nstac'),
+                swin=detector.get('swin'),
+                lwin=detector.get('lwin'),
+                min_trigger_length=p['min_trigger_length'],
+                max_trigger_length=p['max_trigger_length'],
+                delete_long_trigger=p['delete_long_trigger'],
+            )
+            self.window_duration_stats['stalta_rejected_short'] += st_stats['stalta_rejected_short']
+            self.window_duration_stats['stalta_rejected_long'] += st_stats['stalta_rejected_long']
+
+            # Remove triggers from coincident gaps (exact upstream REDPy check)
+            triggers = _gap_check(detector, triggers, stream)
+
+            # Enforce window edge margin before Layer 2 envelope evaluation
+            edge_triggers = [
+                trig for trig in triggers
+                if (starttime + atrig <= trig['time'] < endtime - atrig)
+            ]
+            if not edge_triggers:
+                return []
+
+            # Layer 2: Physical envelope-duration filter (with boundary tail extraction)
+            kept_triggers = edge_triggers
+            if has_active_envelope_filter(p):
+                env_min = p['env_min_duration']
+                env_max = p['env_max_duration']
+                gap_tol = p['env_gap_tolerance_sec']
+                noise_pre = p['env_noise_pre_sec']
+                smooth_sec = p['env_smooth_sec']
+                search_max = max(env_max, env_min, 15.0) + gap_tol + 5.0
+                pre_needed = noise_pre + max(1.0, 0.5 * smooth_sec) + 1.0
+                maxdt = float(detector.get('maxdt') or 0.0)
+
+                has_raw_stream = self.stream is not None and len(self.stream) > 0
+                if has_raw_stream:
+                    min_self_start = min(tr.stats.starttime for tr in self.stream)
+                    max_self_end = max(tr.stats.endtime for tr in self.stream)
+                else:
+                    min_self_start = starttime
+                    max_self_end = endtime
+
+                kept_triggers = []
+                for trig in edge_triggers:
+                    t_trig = trig['time']
+                    eval_stream = stream
+                    need_left = (
+                        has_raw_stream
+                        and (t_trig - pre_needed < starttime)
+                        and (min_self_start < starttime - 1.0)
+                    )
+                    need_right = (
+                        has_raw_stream
+                        and (t_trig + search_max > endtime)
+                        and ((max_self_end - maxdt) > endtime + 1.0)
+                    )
+                    if need_left or need_right:
+                        local_start = max(min_self_start, t_trig - pre_needed - 5.0)
+                        local_end = min(max_self_end - maxdt, t_trig + search_max + 5.0)
+                        if local_end > local_start + 2.0:
+                            eval_stream = self._build_window_stream(
+                                detector, local_start, local_end
+                            )
+
+                    env_res = evaluate_network_envelope_duration(
+                        trig_time=t_trig,
+                        trace_ids=trig.get('trace_ids', []),
+                        stream=eval_stream,
+                        params=p,
+                        swin=float(detector.get('swin')),
+                        search_max_sec=search_max,
+                    )
+                    if env_res['status'] == 'short_env':
+                        self.window_duration_stats['env_rejected_short'] += 1
+                        continue
+                    if env_res['status'] == 'long_env':
+                        self.window_duration_stats['env_rejected_long'] += 1
+                        continue
+                    kept_triggers.append(trig)
+
+            trigoff = float(detector.get('trigoff'))
+            return [
+                Trigger(
+                    detector,
+                    trig['time'],
+                    float(np.max(trig['cft_peaks']) - trigoff),
+                    stream,
+                )
+                for trig in kept_triggers
+            ]
 
     return PsysmonWaveformAdapter(
         stream=stream,
         event_list=event_list,
         skip_redpy_filter=skip_redpy_filter,
+        duration_params=duration_params,
     )

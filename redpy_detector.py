@@ -35,6 +35,11 @@ from psysmon_redpy.redpy_adapter import (
     create_psysmon_waveform_adapter,
     redpy_runtime_context,
 )
+from psysmon_redpy.redpy_duration import (
+    has_active_duration_filters,
+    has_active_envelope_filter,
+    validate_duration_bounds,
+)
 from psysmon_redpy.redpy_utils import (
     export_to_psysmon_event_catalog,
     extract_channel_metadata,
@@ -42,6 +47,7 @@ from psysmon_redpy.redpy_utils import (
     load_psysmon_event_times,
     load_trigger_preset,
     publish_redpy_results,
+    resolve_duration_filter_params,
     resolve_redpy_dir,
     show_node_preferences,
     write_redpy_config,
@@ -124,7 +130,26 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
 
         atrig = 3.0 * winlen / samprate
         ptrig = 1.5 * winlen / samprate
-        return atrig, ptrig, lwin, max(0.0, maxdt)
+
+        env_pre = 0.0
+        env_post = 0.0
+        dur_params = resolve_duration_filter_params(
+            self.pref_manager, trigger_preset_file=preset_file
+        )
+        if has_active_envelope_filter(dur_params):
+            pre_guard = max(1.0, 0.5 * dur_params['env_smooth_sec'])
+            env_pre = min(dur_params['env_noise_pre_sec'] + pre_guard + 5.0, 600.0)
+            env_horizon = max(
+                dur_params['env_max_duration'],
+                dur_params['env_min_duration'],
+                15.0,
+            )
+            env_post = min(
+                env_horizon + dur_params['env_gap_tolerance_sec'] + 5.0,
+                600.0,
+            )
+
+        return atrig, ptrig, lwin, max(0.0, maxdt), env_pre, env_post
 
     def _is_under_event_looper(self):
         parent = getattr(self, 'parent', None)
@@ -137,20 +162,20 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
     @property
     def pre_stream_length(self):
         ''' Pre-window buffer requested from TimeWindowLooper or EventLooper [s]. '''
-        atrig, ptrig, lwin, _maxdt = self._effective_timing_params()
+        atrig, ptrig, lwin, _maxdt, env_pre, _env_post = self._effective_timing_params()
         if self._is_under_event_looper():
             # catfill slices [event - 3*atrig, ...] and get_data pads another -atrig
-            return float(4.0 * atrig + 5.0)
-        return float(atrig + max(lwin, ptrig) + 5.0)
+            return float(max(4.0 * atrig, env_pre) + 5.0)
+        return float(max(atrig + max(lwin, ptrig), env_pre) + 5.0)
 
     @property
     def post_stream_length(self):
         ''' Post-window buffer requested from TimeWindowLooper or EventLooper [s]. '''
-        atrig, _ptrig, _lwin, maxdt = self._effective_timing_params()
+        atrig, _ptrig, _lwin, maxdt, _env_pre, env_post = self._effective_timing_params()
         if self._is_under_event_looper():
             # catfill slices [..., event + 4*atrig + maxdt] and get_data pads +atrig
-            return float(5.0 * atrig + maxdt + 5.0)
-        return float(atrig + maxdt + 5.0)
+            return float(max(5.0 * atrig, env_post) + maxdt + 5.0)
+        return float(max(atrig, env_post) + maxdt + 5.0)
 
     # ------------------------------------------------------------------
     # Preferences (5 Streamlined Tabs, Pure JSON-Serializable PrefItems)
@@ -467,6 +492,39 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
             digits=2,
             tool_tip='STA/LTA trigger-off threshold.',
         ))
+        trig_group.add_item(FloatSpinPrefItem(
+            name='min_trigger_length',
+            label='min trigger length [s] (0=off)',
+            value=0.0,
+            limit=(0.0, 600.0),
+            increment=0.5,
+            digits=2,
+            tool_tip=(
+                'Drop single-station STA/LTA triggers shorter than this duration [s] before\n'
+                'network coincidence (0.0 = disabled / exact upstream REDPy behavior).'
+            ),
+        ))
+        trig_group.add_item(FloatSpinPrefItem(
+            name='max_trigger_length',
+            label='max trigger length [s] (0=off)',
+            value=0.0,
+            limit=(0.0, 3600.0),
+            increment=1.0,
+            digits=2,
+            tool_tip=(
+                'Maximum single-station STA/LTA trigger duration [s] (0.0 = disabled / exact\n'
+                'upstream REDPy behavior). Active in psysmon_redpy adapter only (omitted from .cfg).'
+            ),
+        ))
+        trig_group.add_item(CheckBoxPrefItem(
+            name='delete_long_trigger',
+            label='delete long triggers (vs. truncate)',
+            value=True,
+            tool_tip=(
+                'Active only when max_trigger_length > 0. Checked: delete entire long single-station\n'
+                'trigger before coincidence sum. Unchecked: ObsPy truncate/force-release at max length.'
+            ),
+        ))
 
         # === TAB 3: Quality Control ===
         qc_page = self.pref_manager.add_page('Quality Control')
@@ -525,6 +583,69 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
             value=2,
             limit=(1, 500),
             tool_tip='Channels below telefi required to flag as teleseism (auto-clamped to nsta).',
+        ))
+
+        env_group = qc_page.add_group('Envelope Duration Filter')
+        env_group.add_item(FloatSpinPrefItem(
+            name='env_min_duration',
+            label='min envelope duration [s] (0=off)',
+            value=0.0,
+            limit=(0.0, 600.0),
+            increment=0.5,
+            digits=2,
+            tool_tip=(
+                'Reject network triggers whose median physical waveform envelope duration\n'
+                'D_env < env_min_duration [s] (0.0 = disabled). Catches sub-swin clicks/glitches.'
+            ),
+        ))
+        env_group.add_item(FloatSpinPrefItem(
+            name='env_max_duration',
+            label='max envelope duration [s] (0=off)',
+            value=0.0,
+            limit=(0.0, 3600.0),
+            increment=5.0,
+            digits=2,
+            tool_tip=(
+                'Reject network triggers whose median physical waveform envelope duration\n'
+                'D_env > env_max_duration [s] (0.0 = disabled). Catches tremor/rockfalls even\n'
+                'when STA/LTA LTA adapts early.'
+            ),
+        ))
+        env_group.add_item(FloatSpinPrefItem(
+            name='env_snr_factor',
+            label='envelope SNR threshold',
+            value=2.5,
+            limit=(1.1, 50.0),
+            increment=0.25,
+            digits=2,
+            tool_tip='Envelope amplitude multiplier above frozen pre-event noise median (E_thr = factor * E_noise).',
+        ))
+        env_group.add_item(FloatSpinPrefItem(
+            name='env_smooth_sec',
+            label='envelope RMS smoothing [s]',
+            value=0.25,
+            limit=(0.05, 10.0),
+            increment=0.05,
+            digits=2,
+            tool_tip='Moving-RMS smoothing window W_smooth [s]. Keep below 0.5 * env_min_duration for crisp short rejection.',
+        ))
+        env_group.add_item(FloatSpinPrefItem(
+            name='env_gap_tolerance_sec',
+            label='envelope dip tolerance [s]',
+            value=2.0,
+            limit=(0.1, 30.0),
+            increment=0.5,
+            digits=2,
+            tool_tip='Maximum quiet dip below E_thr bridged inside an event (P-S gaps & coda troughs; never added to D_env).',
+        ))
+        env_group.add_item(FloatSpinPrefItem(
+            name='env_noise_pre_sec',
+            label='pre-event noise baseline [s]',
+            value=10.0,
+            limit=(1.0, 300.0),
+            increment=2.0,
+            digits=1,
+            tool_tip='Length of isolated pre-event noise baseline window ending max(1.0, 0.5*W_smooth) before trigger.',
         ))
 
         # === TAB 4: Correlation ===
@@ -888,11 +1009,48 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
             )
 
         self._detector._set_update_remembers()
+        preset_file = self.pref_manager.get_value('trigger_preset_file')
+        duration_params = resolve_duration_filter_params(
+            self.pref_manager,
+            trigger_preset_file=preset_file,
+            log=self.logger,
+        )
+        validate_duration_bounds(
+            duration_params,
+            trigon=self._detector.get('trigon'),
+            trigoff=self._detector.get('trigoff'),
+            log=self.logger,
+        )
+        atrig_val = float(self._detector.get('atrig'))
+        if duration_params['max_trigger_length'] > atrig_val:
+            self.logger.warning(
+                "RedpyDetectorNode: max_trigger_length (%.2f s) exceeds atrig (%.2f s); "
+                "long triggers starting near sub-window boundaries may hit sub-window edges.",
+                duration_params['max_trigger_length'],
+                atrig_val,
+            )
+        if has_active_duration_filters(duration_params):
+            self.logger.info(
+                "RedpyDetectorNode: Active duration filters — STA/LTA=[%.2f, %.2f]s "
+                "(delete_long=%s), Envelope=[%.2f, %.2f]s (snr=%.2f, smooth=%.2fs, "
+                "gap=%.2fs, pre=%.1fs).",
+                duration_params['min_trigger_length'],
+                duration_params['max_trigger_length'],
+                duration_params['delete_long_trigger'],
+                duration_params['env_min_duration'],
+                duration_params['env_max_duration'],
+                duration_params['env_snr_factor'],
+                duration_params['env_smooth_sec'],
+                duration_params['env_gap_tolerance_sec'],
+                duration_params['env_noise_pre_sec'],
+            )
+
         self._adapter = create_psysmon_waveform_adapter(
             self._detector,
             stream=None,
             event_list=None,
             skip_redpy_filter=skip_filter,
+            duration_params=duration_params,
         )
         self._detector.waveforms = self._adapter
         return True
@@ -965,6 +1123,7 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
         t_wall = time.time()
         n_trig_before = len(self._detector.get('ttable'))
         n_junk_before = len(self._detector.get('jtable'))
+        self._adapter.reset_window_stats()
 
         with redpy_runtime_context(fft_workers=fft_workers):
             if event is not None:
@@ -1018,12 +1177,33 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
             d_junk = len(self._detector.get('jtable')) - n_junk_before
             self._window_count += 1
 
+            dstats = dict(getattr(self._adapter, 'window_duration_stats', {}))
+            dur_total = (
+                dstats.get('stalta_rejected_short', 0)
+                + dstats.get('stalta_rejected_long', 0)
+                + dstats.get('env_rejected_short', 0)
+                + dstats.get('env_rejected_long', 0)
+            )
+            dur_suffix = ''
+            if dur_total > 0:
+                parts = []
+                if dstats.get('stalta_rejected_short', 0):
+                    parts.append(f"short_stalta={dstats['stalta_rejected_short']}")
+                if dstats.get('stalta_rejected_long', 0):
+                    parts.append(f"long_stalta={dstats['stalta_rejected_long']}")
+                if dstats.get('env_rejected_short', 0):
+                    parts.append(f"short_env={dstats['env_rejected_short']}")
+                if dstats.get('env_rejected_long', 0):
+                    parts.append(f"long_env={dstats['env_rejected_long']}")
+                dur_suffix = f", -{dur_total} dur [{', '.join(parts)}]"
+
             self.logger.info(
-                "[REDPy] %s | +%d triggers (+%d junk) | totals: orphans=%d, "
+                "[REDPy] %s | +%d triggers (+%d junk%s) | totals: orphans=%d, "
                 "repeaters=%d, families=%d (%.2f s)",
                 label,
                 d_trig,
                 d_junk,
+                dur_suffix,
                 len(self._detector.get('otable')),
                 len(self._detector.get('rtable')),
                 len(self._detector),

@@ -27,17 +27,18 @@ To unite both frameworks cleanly while keeping upstream **REDPy** (`/home/db/Sof
               │ obspy.Stream            │ (lat, lon, SCNL)       │ Preferences /
               ▼                         ▼                        │ SQL Catalogs
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│                      psysmon_redpy (9 Collision-Proof Modules)               │
+│                     psysmon_redpy (10 Collision-Proof Modules)               │
 │                                                                              │
 │  [RedpyTriggerView] (TraceDisplay ViewPlugin — plugins_redpy_trigger.py)     │
 │  • Zero `redpy` imports (protects wxPython WXAgg backend)                    │
-│  • Live STA/LTA CF, network coincidence (nstac), Junk/Teleseism QC & winlen  │
-│  • Exports tuned parameters to JSON trigger preset (.json)                   │
+│  • Live STA/LTA CF, Layer 1/2 duration filters (redpy_duration.py),          │
+│    network coincidence (nstac), Junk/Teleseism QC & winlen overlay           │
+│  • Exports all 29 tuned parameters to JSON trigger preset (.json)            │
 │                                    │                                         │
 │                                    ▼ (optional JSON preset + base .cfg)      │
 │  [RedpyDetectorNode] (LooperCollectionChildNode — redpy_detector.py)         │
 │  • Runs under TimeWindowLooper (backfill / bothfill) OR EventLooper (catfill)│
-│  • Zero-disk in-memory waveform injection via PsysmonWaveformAdapter         │
+│  • Zero-disk in-memory waveform & duration filtering (PsysmonWaveformAdapter)│
 │  • Scoped runtime compat context (NumPy 2.4 np.in1d, SciPy irfft workers)    │
 │  • Writes <looper_dir>/redpy/{redpy_settings.cfg, h5/*.h5, runs/<group>/}    │
 │                                    │                                         │
@@ -85,7 +86,7 @@ Several subtle runtime interactions between pSysmon and REDPy are explicitly eng
 
    - **No module in `psysmon_redpy` imports `redpy` at module import time.**
    - All collection nodes lazy-import `redpy` strictly inside `execute()` / `cleanup()` (which execute inside pSysmon's headless worker subprocess `cecSubProcess.py`).
-   - `plugins_redpy_trigger.py`, `redpy_stack.py`, and `redpy_family_stack.py` **never import `redpy` at all**. Diagnostic stack figures in `redpy_stack.py` use Matplotlib's OO `Figure` + `FigureCanvasAgg` directly (zero `pyplot` state machine and zero leaked figures).
+   - `plugins_redpy_trigger.py`, `redpy_duration.py`, `redpy_stack.py`, and `redpy_family_stack.py` **never import `redpy` at all**. Diagnostic stack figures in `redpy_stack.py` use Matplotlib's OO `Figure` + `FigureCanvasAgg` directly (zero `pyplot` state machine and zero leaked figures).
 
 3. **Scoped Runtime Compatibility & Performance Context (`redpy_runtime_context`)**:
    All REDPy calls execute inside [`redpy_runtime_context(fft_workers=...)`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_adapter.py):
@@ -96,16 +97,16 @@ Several subtle runtime interactions between pSysmon and REDPy are explicitly eng
 
 ### 1.3 Zero-Disk In-Memory Waveform Streaming & Dual-Looper Integration
 
-Instead of exporting waveforms to temporary miniSEED files on disk, [`PsysmonWaveformAdapter`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_adapter.py) subclasses `redpy.waveform.Waveform` and overrides `get_data()` to slice directly from pSysmon's in-memory `obspy.Stream`:
+Instead of exporting waveforms to temporary miniSEED files on disk, [`PsysmonWaveformAdapter`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_adapter.py) subclasses `redpy.waveform.Waveform`, overrides `get_data()` to slice directly from pSysmon's in-memory `obspy.Stream`, and conditionally overrides `get_triggers()` when any `psysmon_redpy` duration filter is active (delegating bit-for-bit to upstream `Waveform.get_triggers()` when all duration bounds are `0.0` or `force=True`):
 
 - **Dual-Looper Support**: `RedpyDetectorNode` automatically detects whether its parent is a `TimeWindowLooper` (`backfill` or `bothfill`) or an `EventLooper` (`catfill`) and dynamically adjusts `pre_stream_length` and `post_stream_length`:
 
-  - **`TimeWindowLooper`**: `pre = atrig + max(lwin, ptrig) + 5 s`, `post = atrig + maxdt + 5 s` (~45 s / ~36 s for default `winlen=1024, samprate=100`).
-  - **`EventLooper`**: `pre = 4 * atrig + 5 s`, `post = 5 * atrig + maxdt + 5 s` (~128 s / ~159 s) to satisfy REDPy's `catfill` window slicing (`[-3*atrig, +4*atrig]`) plus `get_data` padding (`+/- atrig`).
+  - **`TimeWindowLooper`**: `pre = max(atrig + max(lwin, ptrig), env_pre) + 5 s`, `post = max(atrig, env_post) + maxdt + 5 s` (~45 s / ~36 s for default `winlen=1024, samprate=100` when envelope filtering is off; expands automatically up to `600 s` when large `env_noise_pre_sec` or `env_max_duration` bounds are enabled via GUI or `trigger_preset_file`).
+  - **`EventLooper`**: `pre = max(4 * atrig, env_pre) + 5 s`, `post = max(5 * atrig, env_post) + maxdt + 5 s` (~128 s / ~159 s) to satisfy REDPy's `catfill` window slicing (`[-3*atrig, +4*atrig]`) plus `get_data` padding (`+/- atrig`).
 
 - **Fast Pre-Filtered Pipeline (`skip_redpy_filter`)**: When an upstream `ProcessingStackLooperChild` already detrended and bandpassed the stream (for example using `psysmon_seismic`'s accelerated stack with `ArrayStackingNode`), setting `skip_redpy_filter = True` bypasses REDPy's redundant 2-corner bandpass while still checking each trace's sampling rate against `samprate`. If `source_sr / samprate` is an exact integer (e.g., 400 Hz &rarr; 100 Hz), it uses fast strided decimation (`decimate(factor, no_filter=True)`); otherwise it falls back to Fourier resampling.
 - **Deterministic Geometry & Virtual Array Centroids**: Station coordinates `(stalats, stalons)` and deterministic SCNL ordering are extracted directly from pSysmon's `geometry_inventory` via [`extract_channel_metadata()`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_utils.py). When virtual beam stations from `ArrayStackingNode` (e.g. `AP231` stacked from `AP231A/B/C`) are present, centroid coordinates are computed automatically from the constituent physical stations. Missing stations during outages are cleanly padded with zero traces so REDPy's fixed HDF5 channel schema (`nsta`) is never violated.
-- **Safe `deepcopy` During `Detector.expand()`**: `PsysmonWaveformAdapter` stores **no** references to `project`, SQL sessions, or GUI objects and implements a custom `__deepcopy__` that shallow-references the active `stream`, ensuring `Detector.expand()` (triggered automatically when family strings exceed `max_famlen` or when >500 rows are removed) never crashes or duplicates waveform buffers in RAM.
+- **Safe `deepcopy` During `Detector.expand()`**: `PsysmonWaveformAdapter` stores **no** references to `project`, SQL sessions, or GUI objects and implements a custom `__deepcopy__` that shallow-references the active `stream` while preserving `duration_params`, ensuring `Detector.expand()` (triggered automatically when family strings exceed `max_famlen` or when >500 rows are removed) never crashes or duplicates waveform buffers in RAM.
 
 ### 1.4 Output Directory Layout, `ResultBag`, and Dedicated SQL `EventCatalog`
 
@@ -116,7 +117,7 @@ When executed inside a `TimeWindowLooper` or `EventLooper`, `RedpyDetectorNode` 
 ```
 <looper_output_dir>/
 ├── redpy/
-│   ├── redpy_settings.cfg              # Materialized REDPy config (absolute paths)
+│   ├── redpy_settings.cfg              # Materialized REDPy config (absolute paths, pure v1.2.0 keys)
 │   ├── h5/
 │   │   └── <groupname>.h5              # Native REDPy PyTables HDF5 database
 │   ├── runs/
@@ -136,7 +137,7 @@ When executed inside a `TimeWindowLooper` or `EventLooper`, `RedpyDetectorNode` 
 
 Option 2 ([`RedpyFamilyStackNode`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_family_stack.py)) writes its 3C / full-bandwidth stacks and aligned event gathers into `<event_looper_dir>/redpy_stacks/` (or any custom `output_dir`) and publishes `redpy_family_stacks` into the `EventLooper` output directory.
 
-Because `redpy_settings.cfg` uses absolute paths (with guaranteed trailing `os.sep` on `outputpath`), the resulting database is 100% compatible with both `RedpyOutputNode` / `RedpyCatalogManageNode` and upstream REDPy CLI tools such as `redpy-remove-family-gui -c <looper_dir>/redpy/redpy_settings.cfg`.
+Because `redpy_settings.cfg` uses absolute paths (with guaranteed trailing `os.sep` on `outputpath`) and strictly excludes `psysmon_redpy`'s adapter-only duration parameters, the resulting database is 100% compatible with both `RedpyOutputNode` / `RedpyCatalogManageNode` and upstream REDPy CLI tools such as `redpy-remove-family-gui -c <looper_dir>/redpy/redpy_settings.cfg`.
 
 #### Dedicated SQL `EventCatalog` Integration (Opt-In)
 
@@ -155,15 +156,16 @@ Rather than altering pSysmon's project SQL schema (`.ppr`) with custom tables, `
 
 | Module | Primary Symbols | Role |
 | :--- | :--- | :--- |
-| [`__init__.py`](file:///home/db/Software/psysmon/psysmon_redpy/__init__.py) | `collection_node_modules`, `plugin_modules` | Package metadata (`version = "0.2.0"`, `docEntryPoint = "REDPy_psysmon_guide.md"`), locale safeguard, zero `redpy` imports. |
-| [`redpy_utils.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_utils.py) | `write_redpy_config`, `extract_channel_metadata`, `export_to_psysmon_event_catalog`, `publish_redpy_results` | 5-level config materialization, geometry & virtual array centroids, JSON preset I/O, `ResultBag` publishing, bulk SQL `EventCatalog` export/load. |
-| [`redpy_adapter.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_adapter.py) | `redpy_runtime_context`, `create_psysmon_waveform_adapter` | Zero-disk `PsysmonWaveformAdapter(Waveform)`, fast strided decimation, safe `__deepcopy__`, NumPy 2.4 & SciPy `irfft` worker context manager. |
+| [`__init__.py`](file:///home/db/Software/psysmon/psysmon_redpy/__init__.py) | `collection_node_modules`, `plugin_modules` | Package metadata (`version = "0.2.1"`, `docEntryPoint = "REDPy_psysmon_guide.md"`), locale safeguard, zero `redpy` imports. |
+| [`redpy_duration.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_duration.py) | `analyze_channel_trigger_onsets`, `run_coincidence_trigger_with_duration_filters`, `measure_trace_envelope_duration`, `evaluate_network_envelope_duration` | Shared pure-NumPy/ObsPy two-layer event duration filtering engine (Layer 1 single-station STA/LTA min/max length + Layer 2 physical moving-RMS envelope duration against frozen pre-event noise baseline); zero `redpy`/`wx` imports. |
+| [`redpy_utils.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_utils.py) | `write_redpy_config`, `resolve_duration_filter_params`, `extract_channel_metadata`, `export_to_psysmon_event_catalog`, `publish_redpy_results` | 5-level config materialization (pure REDPy `.cfg` guard), geometry & virtual array centroids, 29-key JSON preset I/O, `ResultBag` publishing, bulk SQL `EventCatalog` export/load. |
+| [`redpy_adapter.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_adapter.py) | `redpy_runtime_context`, `create_psysmon_waveform_adapter` | Zero-disk `PsysmonWaveformAdapter(Waveform)`, optional Layer 1/2 `get_triggers()` override with boundary tail extraction & accumulating stats, fast strided decimation, safe `__deepcopy__`, NumPy 2.4 & SciPy `irfft` worker context manager. |
 | [`redpy_stack.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_stack.py) | `align_family_waveforms`, `compute_family_stack`, `export_family_stack_products`, `plot_family_stack_figure` | Shared pure-NumPy/SciPy/ObsPy family alignment, mean/median/PWS stacking, automatic QC metrics (`mean_cc_to_stack`, `snr_gain`), `FLOAT64` MiniSEED / Pickle `obspy.Stream` export, and headless `FigureCanvasAgg` plotting. |
-| [`plugins_redpy_trigger.py`](file:///home/db/Software/psysmon/psysmon_redpy/plugins_redpy_trigger.py) | `RedpyTriggerView`, `RedpyTriggerViewNode`, `compute_network_triggers_and_qc` | Interactive `TraceDisplay` `ViewPlugin` (zero `redpy` import), live STA/LTA + coincidence + Junk/Teleseism QC + `winlen` overlay + JSON preset export. |
-| [`redpy_detector.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_detector.py) | `RedpyDetectorNode` | `LooperCollectionChildNode` supporting `TimeWindowLooper` (`backfill`/`bothfill`) and `EventLooper` (`catfill`), checkpoints, concise logging, cleanup exports. |
+| [`plugins_redpy_trigger.py`](file:///home/db/Software/psysmon/psysmon_redpy/plugins_redpy_trigger.py) | `RedpyTriggerView`, `RedpyTriggerViewNode`, `compute_network_triggers_and_qc` | Interactive `TraceDisplay` `ViewPlugin` (zero `redpy` import), live single-pass STA/LTA + Layer 1/2 duration filtering + coincidence + Junk/Teleseism QC + `winlen` overlay + 29-key JSON preset export. |
+| [`redpy_detector.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_detector.py) | `RedpyDetectorNode` | `LooperCollectionChildNode` supporting `TimeWindowLooper` (`backfill`/`bothfill`) and `EventLooper` (`catfill`), duration filtering controls, dynamic buffers, checkpoints, concise logging, cleanup exports. |
 | [`redpy_output.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_output.py) | `RedpyOutputNode`, `parse_family_list` | Standalone `CollectionNode` for force re-plotting, custom timelines, detailed HTML reports, vector PDFs, junk QC plots, `meta.html`, Option 1 HDF5 family stacks & aligned `obspy.Stream` export, and SQL/ResultBag exports. |
-| [`redpy_family_stack.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_family_stack.py) | `RedpyFamilyStackNode` | `LooperCollectionChildNode` under `EventLooper` for Option 2 full-bandwidth / 3C (`E, N, Z`) family waveform stacking (`per_station_3c` + optional `align_fmin`/`align_fmax`) and aligned individual-event `obspy.Stream` export. |
-| [`redpy_manage.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_manage.py) | `RedpyCatalogManageNode` | Standalone `CollectionNode` for explicit removal, small-family pruning (`listonly=True` safe default), junk clearing, HDF5 table expansion, catalog comparison, and family locations. |
+| [`redpy_family_stack.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_family_stack.py) | `RedpyFamilyStackNode` | `LooperCollectionChildNode` under `EventLooper` for Option 2 full-bandwidth / 3C (`E`, `N`, `Z`) family waveform stacking (`per_station_3c` + optional `align_fmin`/`align_fmax`) and aligned individual-event `obspy.Stream` export. |
+| [`redpy_manage.py`](file:///home/db/Software/psysmon/psysmon_redpy/redpy_manage.py) | `RedpyCatalogManageNode` | Standalone `CollectionNode` for explicit removal, small-family pruning (`listonly=True` safe dry-run default), junk clearing, HDF5 table expansion, catalog comparison, and family locations. |
 
 ---
 
@@ -179,14 +181,17 @@ Rather than altering pSysmon's project SQL schema (`.ppr`) with custom tables, `
 | | `swin` | FloatSpin | `0.7` s | Short-term average (STA) window length (0.05–600 s). |
 | | `lwin` | FloatSpin | `8.0` s | Long-term average (LTA) window length (0.5–3600 s). |
 | | `trigon` | FloatSpin | `3.0` | STA/LTA trigger-ON threshold. Drawn as a dashed red horizontal line. |
-| | `trigoff` | FloatSpin | `2.0` | STA/LTA trigger-OFF threshold. Drawn as a dotted grey horizontal line. |
+| | `trigoff` | FloatSpin | `2.0` | STA/LTA trigger-OFF threshold. Drawn as a dotted orange horizontal line. |
 | | `nstac` | IntegerSpin | `3` | Minimum number of simultaneously triggered channels required for a network coincidence trigger. |
 | | `winlen` | IntegerSpin | `1024` smp | REDPy correlation window length in samples; defines duplicate-trigger spacing (`mintrig = 0.75 * winlen / samprate`) and the optional correlation-window span preview. |
+| | `min_trigger_length` | FloatSpin | `0.0` s | *(Layer 1, `0.0` = off)* Drops single-station STA/LTA trigger intervals `(t_off - t_on) < min_trigger_length` before network coincidence (right-censored trace-edge triggers are preserved). |
+| | `max_trigger_length` | FloatSpin | `0.0` s | *(Layer 1, `0.0` = off)* Maximum single-station STA/LTA trigger duration (0–3600 s). Set `0.0` for exact upstream REDPy behavior. |
+| | `delete_long_trigger` | CheckBox | `True` | *(Active only when `max_trigger_length > 0`)* Checked: masks and deletes the entire long single-station interval before coincidence sum. Unchecked: ObsPy truncate/force-release at `max_trigger_length`. |
 | **Filter Preview** | `apply_redpy_bandpass` | CheckBox | `False` | Leave unchecked when filtering in `TraceDisplay`'s Processing Stack. Check to preview REDPy's standalone 2-corner zero-phase `[fmin, fmax]` bandpass + resample. |
 | | `samprate` | FloatSpin | `100.0` Hz | Target REDPy sampling rate used when `apply_redpy_bandpass` is checked and exported into the JSON preset. |
 | | `fmin` | FloatSpin | `1.0` Hz | Lower bandpass corner frequency (Hz). |
 | | `fmax` | FloatSpin | `10.0` Hz | Upper bandpass corner frequency (Hz). |
-| **Quality Control** | `show_qc_classification` | CheckBox | `True` | Evaluate REDPy's exact `clean_junk()` criteria on every network trigger and color-code markers (`green` = accept, `red` = junk, `purple` = teleseism, `orange` = both). |
+| **Quality Control** | `show_qc_classification` | CheckBox | `True` | Evaluate REDPy's exact `clean_junk()` criteria on every surviving network trigger and color-code markers (`green` = accept, `red` = junk, `purple` = teleseism, `brown` = both). |
 | | `kurtwin` | FloatSpin | `5.0` s | Time window centered on each trigger for time-domain kurtosis calculation. |
 | | `kurtmax` | FloatSpin | `80.0` | Time-domain kurtosis threshold above which a channel is flagged as a spike. |
 | | `kurtfmax` | FloatSpin | `150.0` | Amplitude-spectrum kurtosis threshold for harmonic noise / calibration pulses. |
@@ -198,15 +203,38 @@ Rather than altering pSysmon's project SQL schema (`.ppr`) with custom tables, `
 | | `telefi` | FloatSpin | `-1.5` | Frequency Index threshold below which a channel flags teleseismic energy. |
 | | `teleok` | IntegerSpin | `2` | Number of channels with `FI < telefi` required to reject a trigger as a teleseism. |
 | | `enforce_edge_margin` | CheckBox | `False` | When checked, discards triggers within `atrig = 3 * winlen / samprate` of display window edges (matches continuous `backfill` edge handling; off by default for tight interactive zooms). |
-| **Display & Actions** | `show_channel_triggers` | CheckBox | `True` | Lightly shade individual single-channel trigger-on/off intervals. |
+| **Envelope Duration** *(Collapsible)* | `env_min_duration` | FloatSpin | `0.0` s | *(Layer 2, `0.0` = off)* Rejects network triggers whose median physical waveform envelope duration $D_{\text{env}} < \text{env\_min\_duration}$ (catches sub-`swin` clicks, glitches, footsteps; runs independently of `show_qc_classification`). |
+| | `env_max_duration` | FloatSpin | `0.0` s | *(Layer 2, `0.0` = off)* Rejects network triggers whose median physical waveform envelope duration $D_{\text{env}} > \text{env\_max\_duration}$ (catches steady tremor, rockfalls, helicopters even when LTA adapts early). |
+| | `env_snr_factor` | FloatSpin | `2.5` | Envelope amplitude threshold multiplier above the frozen pre-event noise median ($E_{\text{thr}} = \text{env\_snr\_factor} \cdot E_{\text{noise}}$). |
+| | `env_smooth_sec` | FloatSpin | `0.25` s | Moving-RMS smoothing window $W_{\text{smooth}}$ (0.05–10 s). Keep below `0.5 * env_min_duration` for crisp short-event rejection. |
+| | `env_gap_tolerance_sec` | FloatSpin | `2.0` s | Maximum quiet dip below $E_{\text{thr}}$ bridged inside an event (bridges P–S gaps and coda troughs without adding `env_gap_tolerance_sec` to reported $D_{\text{env}}$). |
+| | `env_noise_pre_sec` | FloatSpin | `10.0` s | Length of the isolated pre-event noise baseline window ending `max(1.0, 0.5 * env_smooth_sec)` before trigger onset (1–300 s). |
+| **Display & Actions** | `show_channel_triggers` | CheckBox | `True` | Shade individual single-channel trigger intervals (viewport-culled, capped at 2,000 patches per category): yellow = accepted, hatched slate-blue (`\\\`) = rejected too short, hatched red-orange (`///`) = rejected too long. |
 | | `show_corr_window` | CheckBox | `True` | Shade the `[trig - 0.1*winlen/fs, trig + 0.9*winlen/fs]` correlation window on accepted triggers. |
-| | `show_qc_labels` | CheckBox | `False` | Annotate each network trigger with compact `FI` and max kurtosis (`K`) text labels. |
+| | `show_qc_labels` | CheckBox | `False` | Annotate each network trigger with compact `FI`, max kurtosis (`K`), and measured envelope duration (`D=...s` when Layer 2 is active). |
 | | `y_scale` | SingleChoice | `linear` | Characteristic-function y-axis scaling (`linear` or `log`). |
-| | **Recompute & Redraw** | ActionItem | Button | Recomputes STA/LTA, network coincidence, and QC on the current in-memory stream without re-reading disk. |
-| | **Save Trigger Preset (.json)** | ActionItem | Button | Exports all 20 trigger, filter, FI, and QC keys (`TRIGGER_PRESET_KEYS`) to a `.json` file loadable by `RedpyDetectorNode`. |
+| | **Recompute & Redraw** | ActionItem | Button | Recomputes STA/LTA, duration filters, network coincidence, and QC on the current in-memory stream without re-reading disk. |
+| | **Save Trigger Preset (.json)** | ActionItem | Button | Exports all **29** tuned trigger, filter, FI, QC, and duration-filter keys (`TRIGGER_PRESET_KEYS`) to a `.json` file loadable by `RedpyDetectorNode`. |
+
+#### `TraceDisplay` Visual Legend & Layer 1 vs. Layer 2 Duration Filtering Guide
+
+| Visual Element | Meaning |
+| :--- | :--- |
+| **Yellow shaded channel span** | Accepted single-channel STA/LTA trigger interval (`t_on` &rarr; `t_off`) |
+| **Hatched slate-blue channel span (`\\\`)** | Single-channel STA/LTA interval rejected by `min_trigger_length` (pre-coincidence) |
+| **Hatched red-orange channel span (`///`)** | Single-channel STA/LTA interval rejected by `max_trigger_length` (`delete_long_trigger = True`) |
+| **Green solid vertical line** (+ green span) | Accepted network trigger (`accept`) + REDPy `winlen` correlation window |
+| **Cyan dash-dot vertical line** | Network trigger rejected by Layer 2 `env_min_duration` (`short_env`; label shows `D=...s`) |
+| **Dark-orange dash-dot vertical line** | Network trigger rejected by Layer 2 `env_max_duration` (`long_env`; label shows `D=...s`) |
+| **Red dashed / Purple dashed / Brown dotted line** | Rejected by REDPy QC: `junk` (spike/harmonic), `tele` (teleseism), or `both` |
 
 > [!TIP]
-> **Performance & Replicated Traces**: When viewing long windows (e.g. 24 h at 400 Hz), `RedpyTriggerView` computes `coincidence_trigger()` once per `plot()` refresh and applies min-max envelope decimation when plotting >100,000 samples so every STA/LTA peak remains visible at interactive speed. If `ArrayStackingNode` is active in `output_mode = 'replicate'`, the plugin logs a warning because identical replicated traces artificially inflate coincidence counts (`nstac`); switch `ArrayStackingNode` to `output_mode = 'replace'` for true multi-station tuning.
+> **Choosing Layer 1 vs. Layer 2 Duration Filtering (All Disabled at `0.0` by Default)**:
+> - **Why two layers exist**: STA/LTA ratios self-adapt — on a steady 30-second rockfall or volcanic tremor, the LTA catches up to the STA within `~lwin` seconds and drops below `trigoff`, making STA/LTA trigger length look short (~2–4 s) even though physical shaking lasts 30 s. Conversely, a 0.1 s click smears across `swin` (0.7 s) in the STA/LTA CF.
+> - **Use Layer 1 (`min_trigger_length` / `max_trigger_length`)** to drop brief marginal CF pokes (`< 0.5 s`) and long ramping/emergent STA/LTA triggers before coincidence summation (`delete_long_trigger = True` deletes the entire long interval cleanly).
+> - **Use Layer 2 (`env_min_duration` / `env_max_duration`)** to measure true physical shaking duration $D_{\text{env}}$ against a **frozen pre-event moving-RMS noise baseline** (immune to LTA adaptation, raw DC offsets, zero-filled gaps, and pre-event glitches; bridges P–S dips `<= env_gap_tolerance_sec` while tracking exact `last_above_idx`).
+> - **Swarm & smoothing tips**: In dense earthquake swarms where foreshocks occur every 5–10 s, shorten `env_noise_pre_sec` (e.g. `5–8 s`) or lengthen it (`20–30 s`) so background noise occupies `> 50%` of the pre-event median window. Keep `env_smooth_sec < 0.5 * env_min_duration` (default `0.25 s`) because boxcar RMS smoothing broadens impulses to width $\approx W_{\text{smooth}}$.
+> - **Performance & Replicated Traces**: `RedpyTriggerView` computes per-channel CFs in a single shared pass (~2&times; faster), applies min-max envelope decimation when plotting >100,000 samples, and culls channel spans to the visible viewport. If `ArrayStackingNode` is active in `output_mode = 'replicate'`, switch it to `output_mode = 'replace'` so identical traces do not inflate `nstac`.
 
 ---
 
@@ -223,14 +251,14 @@ Rather than altering pSysmon's project SQL schema (`.ppr`) with custom tables, `
 | | `run_mode` | SingleChoice | `initialize_new` | • `initialize_new`: Creates a fresh HDF5 catalog inside `<looper_dir>/redpy/`.<br>• `resume_existing`: Opens and appends to an existing REDPy run pointed to by `existing_redpy_dir`. |
 | | `existing_redpy_dir` | DirBrowse | `''` | Existing looper folder, `redpy/` subfolder, or directory containing `redpy_settings.cfg` (used when `run_mode = resume_existing`). |
 | | `base_config_file` | FileBrowse | `''` | Optional REDPy `settings.cfg` template file supplying advanced/niche keys not exposed in the GUI. See **Section 2.2.1** for full precedence rules and examples. |
-| | `trigger_preset_file` | FileBrowse | `''` | Optional `.json` trigger preset exported from `TraceDisplay`'s `RedpyTriggerView`. Overrides matching trigger/filter/QC fields at runtime. |
+| | `trigger_preset_file` | FileBrowse | `''` | Optional `.json` trigger preset exported from `TraceDisplay`'s `RedpyTriggerView`. Overrides matching trigger, filter, QC, and duration-filter parameters at runtime. |
 | **Stations & Catalog (Bothfill / Catfill)** | `station_order` | TextEdit | `''` | Optional comma-separated station order (e.g. `AP231,AP232,AP233`). Blank uses deterministic alphabetical SCNL sorting. |
 | | `station_offsets` | TextEdit | `0` | Optional comma-separated left time-shift per channel in seconds (e.g. `0,0.4,0.8`), or `0` to disable. Must match `nsta` if non-zero. |
 | | `printsta` | IntegerSpin | `0` | 0-based channel index used for family preview thumbnails and amplitude timelines (auto-clamped to `0..nsta-1`). |
 | | `catalog_source` | SingleChoice | `none` | Optional catalog for `TimeWindowLooper` **`bothfill`** mode (forces catalog events in addition to continuous STA/LTA): `none`, `psysmon_event_catalog`, or `csv_file`. Ignored under `EventLooper`. |
 | | `event_catalog_name` | TextEdit | `''` | Name of an existing pSysmon SQL `EventCatalog` when `catalog_source = psysmon_event_catalog`. |
 | | `catalog_csv_file` | FileBrowse | `''` | Path to a CSV catalog (containing a `Time` column) when `catalog_source = csv_file`. |
-| | `force_trigger` | CheckBox | `False` | Under `EventLooper` (`catfill`), forces a trigger at every event's `start_time` and bypasses STA/LTA + junk QC. |
+| | `force_trigger` | CheckBox | `False` | Under `EventLooper` (`catfill`), forces a trigger at every event's `start_time` and bypasses STA/LTA, duration filters, and junk QC. |
 | | `use_arrival_time` | CheckBox | `False` | Estimate P-wave arrival time to network center for CSV catalogs containing `Latitude`, `Longitude`, and `Depth`. |
 | **Runtime & Scaling** | `nsec` | IntegerSpin | `3600` s | Internal REDPy sub-chunk duration (60–86400 s). Large looper windows (e.g. 24 h) are automatically subdivided into `nsec` steps. |
 | | `minorph` | FloatSpin | `0.05` d | Minimum retention age (days) for low-SNR orphans before expiration. |
@@ -260,6 +288,9 @@ Rather than altering pSysmon's project SQL schema (`.ppr`) with custom tables, `
 | | `lwin` | FloatSpin | `8.0` s | Long-term average (LTA) window length (s). |
 | | `trigon` | FloatSpin | `3.0` | STA/LTA trigger-ON threshold. |
 | | `trigoff` | FloatSpin | `2.0` | STA/LTA trigger-OFF threshold. |
+| | `min_trigger_length` | FloatSpin | `0.0` s | *(Adapter-only, `0.0` = off)* Minimum single-station STA/LTA interval length before coincidence (0–600 s). Omitted from `redpy_settings.cfg`. |
+| | `max_trigger_length` | FloatSpin | `0.0` s | *(Adapter-only, `0.0` = off)* Maximum single-station STA/LTA interval length (0–3600 s). Omitted from `redpy_settings.cfg`. |
+| | `delete_long_trigger` | CheckBox | `True` | *(Active when `max_trigger_length > 0`)* Checked deletes the entire long trigger before coincidence; unchecked truncates/force-releases at `max_trigger_length`. |
 
 ### Tab 3: `Quality Control`
 
@@ -271,6 +302,12 @@ Rather than altering pSysmon's project SQL schema (`.ppr`) with custom tables, `
 | | `oratiomax` | FloatSpin | `0.20` | Maximum MAD outlier ratio (`z > 4.45`). Set to `1.0` to disable kurtosis/outlier rejection. |
 | **Teleseism Rejection** | `telefi` | FloatSpin | `-1.5` | Frequency Index below which a channel flags teleseismic energy. |
 | | `teleok` | IntegerSpin | `2` | Number of channels with `FI < telefi` required to classify a trigger as a teleseism (auto-clamped to `nsta`). |
+| **Envelope Duration Filter** | `env_min_duration` | FloatSpin | `0.0` s | *(Adapter-only, `0.0` = off)* Minimum median physical envelope duration $D_{\text{env}}$ across triggering channels (0–600 s). |
+| | `env_max_duration` | FloatSpin | `0.0` s | *(Adapter-only, `0.0` = off)* Maximum median physical envelope duration $D_{\text{env}}$ (0–3600 s; automatically expands `post_stream_length` up to 600 s). |
+| | `env_snr_factor` | FloatSpin | `2.5` | Envelope amplitude threshold multiplier above the frozen pre-event noise median (1.1–50). |
+| | `env_smooth_sec` | FloatSpin | `0.25` s | Moving-RMS envelope smoothing window $W_{\text{smooth}}$ (0.05–10 s). |
+| | `env_gap_tolerance_sec` | FloatSpin | `2.0` s | Maximum quiet dip below threshold bridged inside an event (0.1–30 s; never added to $D_{\text{env}}$). |
+| | `env_noise_pre_sec` | FloatSpin | `10.0` s | Isolated pre-event noise baseline window length ending `max(1.0, 0.5*W_smooth)` before onset (1–300 s; automatically expands `pre_stream_length`). |
 
 ### Tab 4: `Correlation`
 
@@ -332,7 +369,7 @@ When `RedpyDetectorNode` initializes a new run (`write_redpy_config()`), it merg
 1. **Level 1 (Lowest) — REDPy v1.2.0 Built-In Defaults** (`REDPY_DEFAULTS`).
 2. **Level 2 — Optional `base_config_file` (`.cfg` template)**: Any recognized key under `[Settings]` is loaded (inline `#` / `;` comments are supported and stripped cleanly; unrecognized keys log a warning and are ignored).
 3. **Level 3 — `RedpyDetectorNode` GUI Preferences**: All exposed GUI parameters override matching keys from `base_config_file`.
-4. **Level 4 — Optional `trigger_preset_file` (`.json` from `TraceDisplay`)**: Overrides matching trigger, filter, FI, and QC keys (`TRIGGER_PRESET_KEYS`).
+4. **Level 4 — Optional `trigger_preset_file` (`.json` from `TraceDisplay`)**: Overrides matching REDPy `.cfg` trigger, filter, FI, and QC keys (`TRIGGER_PRESET_KEYS`). The 9 `psysmon_redpy` duration-filter keys (`min_trigger_length`, `max_trigger_length`, `delete_long_trigger`, `env_*`) are automatically routed to `PsysmonWaveformAdapter` via `resolve_duration_filter_params()` and **omitted from `redpy_settings.cfg`** so `redpy.Config` stays 100% pure upstream REDPy v1.2.0.
 5. **Level 5 (Highest) — Authoritative pSysmon-Managed Fields**: Paths (`outputpath` with guaranteed trailing `os.sep`, `filename`, `searchdir`, `server = file`, `preload = 0.0`) and station geometry (`nsta`, `station`, `channel`, `network`, `location`, `stalats`, `stalons`) are always enforced from the active pSysmon project and looper directory so paths and station schemas can never become inconsistent.
 
 Finally, REDPy invariants (`nstac <= nsta`, `ncor <= nsta`, `teleok <= nsta`, `0 <= printsta < nsta`, `fmin < fmax <= samprate/2`, FI bounds within `[fmin, fmax]`) are validated and clamped if needed. The merged result is written to `<looper_dir>/redpy/redpy_settings.cfg`, and the node explicitly logs every preserved advanced key from `base_config_file` (for example: `Preserved advanced REDPy keys from base_config_file: anotfile, fispanhigh, fispanlow, fixedheight`).
@@ -539,8 +576,8 @@ serr = 5.0
    - Open a representative 1–24 hour window containing known local events, spikes, and noise in `TraceDisplay`.
    - Activate **`View` &rarr; `REDPy STA/LTA`** from the ribbon bar or press **`Ctrl+R`** (and press **`Alt+R`** to open/hide the REDPy STA/LTA preferences dock).
    - If you plan to filter inside `ProcessingStackLooperChild`, configure that exact filter in `TraceDisplay`'s Processing Stack and leave `apply_redpy_bandpass = False`. Otherwise, check `apply_redpy_bandpass = True` and tune `fmin`, `fmax`, and `samprate`.
-   - Adjust `swin`, `lwin`, `trigon`, `trigoff`, `nstac`, `winlen`, and QC thresholds (`kurtmax`, `kurtfmax`, `oratiomax`, `telefi`, `teleok`) and click **Recompute & Redraw** until real local events turn **green** (`accept`), spikes turn **red** (`junk`), and teleseisms turn **purple** (`tele`).
-   - Click **Save Trigger Preset (.json)** and save e.g. `redpy_trigger_preset.json` inside your project folder.
+   - Adjust `swin`, `lwin`, `trigon`, `trigoff`, `nstac`, `winlen`, optional duration bounds (`min_trigger_length`, `max_trigger_length`, and collapsible **`Envelope Duration`** `env_min_duration` / `env_max_duration`), and QC thresholds (`kurtmax`, `kurtfmax`, `oratiomax`, `telefi`, `teleok`). Enable **`show FI / kurtosis / D labels`** to inspect measured envelope durations (`D=...s`) and click **Recompute & Redraw** until real local events turn **green** (`accept`), too-short/too-long signals turn **cyan** (`short_env`) / **dark-orange** (`long_env`) (or hatched channel spans), spikes turn **red** (`junk`), and teleseisms turn **purple** (`tele`).
+   - Click **Save Trigger Preset (.json)** and save e.g. `redpy_trigger_preset.json` inside your project folder (saves all 29 parameters, including duration filters).
 
 2. **Build the Continuous Detection Collection**:
 
@@ -555,7 +592,7 @@ serr = 5.0
 
 3. **Execute & Review**:
 
-   - Execute the collection. Monitor concise per-window progress in the pSysmon log (`[REDPy] ... | +42 triggers (+6 junk) | totals: orphans=12, repeaters=24, families=4`).
+   - Execute the collection. Monitor concise per-window progress in the pSysmon log (`[REDPy] ... | +42 triggers (+6 junk, -14 dur [short_stalta=5, long_env=9]) | totals: orphans=12, repeaters=24, families=4`).
    - Open `<looper_dir>/redpy/runs/<groupname>/overview.html` in a web browser.
 
 ---
@@ -684,4 +721,6 @@ event_matrix = np.vstack([tr.data for tr in sta_traces])
 | **Inflated trigger counts with `ArrayStackingNode`** | Using `ArrayStackingNode` in `output_mode = 'replicate'` feeds identical copies of each stacked beam into REDPy, inflating `nstac` and `ncor`. Always use **`output_mode = 'replace'`** upstream of `RedpyDetectorNode` and `RedpyTriggerView`. |
 | **Warning when resuming earlier than `rtable.attrs.ptime`** | Resuming an existing HDF5 database with timestamps earlier than the last processed time (`ptime`) while `expire_orphans = True` can prematurely expire newly inserted orphans. Process chronologically or set `expire_orphans = false` when backfilling historical gaps. |
 | **Refusal to overwrite SQL `EventCatalog`** | In `replace_catalog` mode, `psysmon_redpy` refuses to overwrite catalogs that lack `author_uri == 'redpy'` and `[psysmon_redpy]` to protect manual catalogs. Use a dedicated `redpy_<groupname>` catalog name. |
+| **Long steady tremor / rockfalls not caught by `max_trigger_length`** | During constant-amplitude shaking, STA/LTA's LTA adapts within `~lwin` seconds and drops below `trigoff`, keeping STA/LTA trigger length short (~2–4 s). Enable Layer 2 **`env_max_duration`** (under `Envelope Duration Filter`), which measures physical shaking duration against a frozen pre-event noise baseline. |
+| **Short glitches not caught by `env_min_duration`** | Moving-RMS smoothing broadens even a 1-sample impulse to width $\approx \text{env\_smooth\_sec}$. Keep `env_smooth_sec` below `0.5 * env_min_duration` (default `0.25 s`) and verify measured `D=...s` values with `show FI / kurtosis / D labels` in `TraceDisplay`. |
 | **`checkcomcat = True` errors on offline machines** | ComCat queries and Cartopy basemap tiles require internet access (`checkcomcat` defaults to `False`). Keep `checkcomcat = False` in offline environments. |
