@@ -13,6 +13,7 @@ Supports both:
 NOTE: Zero top-level `redpy` imports (strictly lazy inside execute/cleanup).
 '''
 
+import configparser
 import os
 import time
 
@@ -41,6 +42,8 @@ from psysmon_redpy.redpy_duration import (
     validate_duration_bounds,
 )
 from psysmon_redpy.redpy_utils import (
+    DEFAULT_WINLEN_SEC,
+    detect_stream_samprate,
     export_to_psysmon_event_catalog,
     extract_channel_metadata,
     get_redpy_dirs,
@@ -50,6 +53,7 @@ from psysmon_redpy.redpy_utils import (
     resolve_duration_filter_params,
     resolve_redpy_dir,
     show_node_preferences,
+    winlen_sec_to_samples,
     write_redpy_config,
 )
 
@@ -84,6 +88,7 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
         self._catalog_events = None
         self._catalog_loaded = False
         self._last_output_dir = None
+        self._cached_timing_params = None
 
     def __getstate__(self):
         state = package_nodes.LooperCollectionChildNode.__getstate__(self)
@@ -91,6 +96,7 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
             '_detector',
             '_adapter',
             '_catalog_events',
+            '_cached_timing_params',
             'project',
         ):
             state.pop(attr, None)
@@ -106,20 +112,41 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
     # Dynamic Pre/Post Stream Buffer Sizing (Dual-Looper Aware)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _compute_env_padding(dur_params):
+        ''' Compute pre/post envelope buffer padding [s] for active Layer 2 filters. '''
+        if not has_active_envelope_filter(dur_params):
+            return 0.0, 0.0
+        pre_guard = max(1.0, 0.5 * dur_params['env_smooth_sec'])
+        env_pre = min(dur_params['env_noise_pre_sec'] + pre_guard + 5.0, 600.0)
+        env_horizon = max(
+            dur_params['env_max_duration'],
+            dur_params['env_min_duration'],
+            15.0,
+        )
+        env_post = min(
+            env_horizon + dur_params['env_gap_tolerance_sec'] + 5.0,
+            600.0,
+        )
+        return env_pre, env_post
+
     def _effective_timing_params(self):
-        winlen = int(self.pref_manager.get_value('winlen') or 1024)
-        samprate = float(self.pref_manager.get_value('samprate') or 100.0)
-        lwin = float(self.pref_manager.get_value('lwin') or 8.0)
+        if self._cached_timing_params is not None:
+            return self._cached_timing_params
 
         preset_file = str(self.pref_manager.get_value('trigger_preset_file') or '').strip()
+        preset_vals = {}
         if preset_file and os.path.isfile(preset_file):
             try:
-                preset = load_trigger_preset(preset_file)
-                winlen = int(preset.get('winlen', winlen))
-                samprate = float(preset.get('samprate', samprate))
-                lwin = float(preset.get('lwin', lwin))
+                preset_vals = load_trigger_preset(preset_file)
             except Exception:
-                pass
+                preset_vals = {}
+
+        dur_params = resolve_duration_filter_params(
+            self.pref_manager,
+            preset_vals=preset_vals,
+        )
+        env_pre, env_post = self._compute_env_padding(dur_params)
 
         offsets_str = str(self.pref_manager.get_value('station_offsets') or '0').strip()
         try:
@@ -128,26 +155,60 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
         except Exception:
             maxdt = 0.0
 
-        atrig = 3.0 * winlen / samprate
-        ptrig = 1.5 * winlen / samprate
+        # In resume_existing mode (before Window 1 opens _detector), read exact
+        # winlen/samprate/lwin from the existing redpy_settings.cfg when present.
+        run_mode = str(self.pref_manager.get_value('run_mode') or 'initialize_new').strip()
+        if run_mode == 'resume_existing':
+            existing_dir = str(self.pref_manager.get_value('existing_redpy_dir') or '').strip()
+            _, _, cfg_path, _ = resolve_redpy_dir(existing_dir)
+            if cfg_path and os.path.isfile(cfg_path):
+                try:
+                    parser = configparser.ConfigParser(
+                        inline_comment_prefixes=('#', ';'),
+                        interpolation=None,
+                    )
+                    parser.read(cfg_path, encoding='utf-8-sig')
+                    if parser.has_section('Settings'):
+                        cfg_w = float(parser.get('Settings', 'winlen', fallback='1024'))
+                        cfg_sr = float(parser.get('Settings', 'samprate', fallback='100.0'))
+                        cfg_lwin = float(parser.get('Settings', 'lwin', fallback='8.0'))
+                        if cfg_sr > 0.0 and cfg_w > 0.0:
+                            eff_sec = cfg_w / cfg_sr
+                            return (
+                                3.0 * eff_sec,
+                                1.5 * eff_sec,
+                                cfg_lwin,
+                                max(0.0, maxdt),
+                                env_pre,
+                                env_post,
+                            )
+                except Exception:
+                    pass
 
-        env_pre = 0.0
-        env_post = 0.0
-        dur_params = resolve_duration_filter_params(
-            self.pref_manager, trigger_preset_file=preset_file
-        )
-        if has_active_envelope_filter(dur_params):
-            pre_guard = max(1.0, 0.5 * dur_params['env_smooth_sec'])
-            env_pre = min(dur_params['env_noise_pre_sec'] + pre_guard + 5.0, 600.0)
-            env_horizon = max(
-                dur_params['env_max_duration'],
-                dur_params['env_min_duration'],
-                15.0,
-            )
-            env_post = min(
-                env_horizon + dur_params['env_gap_tolerance_sec'] + 5.0,
-                600.0,
-            )
+        raw_w = self.pref_manager.get_value('winlen_sec')
+        winlen_sec = DEFAULT_WINLEN_SEC if raw_w is None else float(raw_w)
+        raw_sr = self.pref_manager.get_value('samprate')
+        samprate = 0.0 if raw_sr is None else float(raw_sr)
+        raw_lwin = self.pref_manager.get_value('lwin')
+        lwin = 8.0 if raw_lwin is None else float(raw_lwin)
+
+        if preset_vals.get('winlen_sec') is not None:
+            winlen_sec = float(preset_vals['winlen_sec'])
+        if preset_vals.get('samprate') is not None:
+            samprate = float(preset_vals['samprate'])
+        if preset_vals.get('lwin') is not None:
+            lwin = float(preset_vals['lwin'])
+
+        if samprate > 0.0:
+            eff_sec = winlen_sec_to_samples(winlen_sec, samprate) / samprate
+        else:
+            # Auto native sampling rate before Window 1 arrives:
+            # next_fast_len(..., real=True) even ceiling expands by <= 1.1163x
+            # across [64..65536], and min_samples=64 at 20 Hz is 3.2 s.
+            eff_sec = max(winlen_sec * 1.12, 3.2)
+
+        atrig = 3.0 * eff_sec
+        ptrig = 1.5 * eff_sec
 
         return atrig, ptrig, lwin, max(0.0, maxdt), env_pre, env_post
 
@@ -377,12 +438,16 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
         ))
         filt_group.add_item(FloatSpinPrefItem(
             name='samprate',
-            label='target samprate [Hz]',
-            value=100.0,
-            limit=(1.0, 2000.0),
+            label='target samprate [Hz] (0=native)',
+            value=0.0,
+            limit=(0.0, 2000.0),
             increment=10.0,
             digits=1,
-            tool_tip='Uniform sampling rate stored in REDPy HDF5 tables (Hz).',
+            tool_tip=(
+                'Uniform sampling rate stored in REDPy HDF5 tables [Hz].\n'
+                '0.0 = auto-detect native sampling rate from incoming data stream.\n'
+                'Set e.g. 100.0 to downsample high-rate (400-500 Hz) data for smaller HDF5s.'
+            ),
         ))
         filt_group.add_item(FloatSpinPrefItem(
             name='fmin',
@@ -400,7 +465,7 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
             limit=(0.1, 1000.0),
             increment=0.5,
             digits=2,
-            tool_tip='Upper bandpass corner frequency (Hz). Must be <= samprate / 2.',
+            tool_tip='Upper bandpass corner frequency (Hz). Must be < samprate / 2.',
         ))
 
         fi_group = tf_page.add_group('Frequency Index (FI) Bands')
@@ -652,12 +717,17 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
         corr_page = self.pref_manager.add_page('Correlation')
 
         xcorr_group = corr_page.add_group('Cross-Correlation Matching')
-        xcorr_group.add_item(IntegerSpinPrefItem(
-            name='winlen',
-            label='window length [samples]',
-            value=1024,
-            limit=(64, 65536),
-            tool_tip='Cross-correlation window length in samples (power of 2 recommended, e.g. 512/1024).',
+        xcorr_group.add_item(FloatSpinPrefItem(
+            name='winlen_sec',
+            label='corr window length [s]',
+            value=DEFAULT_WINLEN_SEC,
+            limit=(0.2, 600.0),
+            increment=0.5,
+            digits=2,
+            tool_tip=(
+                'Repeating-family cross-correlation window [trig - 0.1*W, trig + 0.9*W] in seconds.\n'
+                'Converted dynamically from the effective sampling rate to an even fast-FFT sample count.'
+            ),
         ))
         xcorr_group.add_item(FloatSpinPrefItem(
             name='cmin',
@@ -935,10 +1005,15 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
             self._redpy_dirs = get_redpy_dirs(redpy_dir)
             self._last_output_dir = proc_dir
             self._detector = Detector(configfile=cfg_path, verbose=verbose, opened=True)
+            res_sr = float(self._detector.get('samprate'))
+            res_w = int(self._detector.get('winlen'))
             self.logger.info(
                 "RedpyDetectorNode: Resumed existing REDPy HDF5 catalog %s "
-                "(orphans=%d, repeaters=%d, families=%d).",
+                "(sr=%.2f Hz, winlen=%d smp [%.2f s], orphans=%d, repeaters=%d, families=%d).",
                 h5_file,
+                res_sr,
+                res_w,
+                res_w / res_sr,
                 len(self._detector.get('otable')),
                 len(self._detector.get('rtable')),
                 len(self._detector),
@@ -983,6 +1058,31 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
             base_cfg = self.pref_manager.get_value('base_config_file')
             preset_file = self.pref_manager.get_value('trigger_preset_file')
 
+            detected_sr = detect_stream_samprate(
+                stream,
+                expected_scnls=channel_meta['scnl_list'],
+                log=self.logger,
+            )
+            raw_sr_pref = self.pref_manager.get_value('samprate')
+            pref_sr_val = 0.0 if raw_sr_pref is None else float(raw_sr_pref)
+            if detected_sr is None and pref_sr_val <= 0.0:
+                preset_has_sr = False
+                if preset_file and os.path.isfile(str(preset_file).strip()):
+                    try:
+                        pv = load_trigger_preset(str(preset_file).strip())
+                        preset_has_sr = (
+                            pv.get('samprate') is not None
+                            and float(pv['samprate']) > 0.0
+                        )
+                    except Exception:
+                        preset_has_sr = False
+                if not preset_has_sr:
+                    self.logger.warning(
+                        "RedpyDetectorNode: Could not auto-detect sampling rate (no valid matching "
+                        "traces in this window); deferring HDF5 initialization to next valid window."
+                    )
+                    return False
+
             cfg_path, written_settings = write_redpy_config(
                 pref_source=self.pref_manager,
                 cfg_path=cfg_path,
@@ -992,17 +1092,23 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
                 channel_meta=channel_meta,
                 base_config_file=base_cfg,
                 trigger_preset_file=preset_file,
+                detected_samprate=detected_sr,
+                skip_redpy_filter=skip_filter,
                 log=self.logger,
             )
             self._cfg_path = cfg_path
             self._detector = Detector(configfile=cfg_path, verbose=verbose, opened=False)
             self._detector.initialize(overwrite=True)
+            eff_sr = float(written_settings['samprate'])
+            eff_w = int(written_settings['winlen'])
             self.logger.info(
                 "RedpyDetectorNode: Initialized REDPy HDF5 catalog at %s "
-                "(nsta=%d, sr=%.1f Hz, nstac=%d, ncor=%d, cmin=%.2f).",
+                "(nsta=%d, sr=%.2f Hz, winlen=%d smp [%.2f s], nstac=%d, ncor=%d, cmin=%.2f).",
                 h5_path,
                 written_settings['nsta'],
-                written_settings['samprate'],
+                eff_sr,
+                eff_w,
+                eff_w / eff_sr,
                 written_settings['nstac'],
                 written_settings['ncor'],
                 written_settings['cmin'],
@@ -1044,6 +1150,18 @@ class RedpyDetectorNode(package_nodes.LooperCollectionChildNode):
                 duration_params['env_gap_tolerance_sec'],
                 duration_params['env_noise_pre_sec'],
             )
+
+        # Cache exact O(1) timing parameters so subsequent looper windows/events
+        # never re-read trigger_preset_file or redpy_settings.cfg from disk.
+        env_pre, env_post = self._compute_env_padding(duration_params)
+        self._cached_timing_params = (
+            atrig_val,
+            float(self._detector.get('ptrig')),
+            float(self._detector.get('lwin')),
+            max(0.0, float(self._detector.get('maxdt') or 0.0)),
+            env_pre,
+            env_post,
+        )
 
         self._adapter = create_psysmon_waveform_adapter(
             self._detector,

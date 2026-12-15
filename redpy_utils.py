@@ -17,6 +17,7 @@ import os
 
 import numpy as np
 from obspy.core.utcdatetime import UTCDateTime
+from scipy.fft import next_fast_len
 
 import psysmon
 import psysmon.core.result as psy_result
@@ -28,6 +29,9 @@ from psysmon_redpy.redpy_duration import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Default correlation window length [s] across TraceDisplay and RedpyDetectorNode.
+DEFAULT_WINLEN_SEC = 10.0
 
 # Complete set of valid REDPy v1.2.0 [Settings] keys and their default values.
 # Mirrors redpy/config.py so config generation works without importing redpy
@@ -126,8 +130,8 @@ REDPY_DEFAULTS = {
 }
 
 # Keys that are transferred between TraceDisplay's RedpyTriggerView preset
-# and RedpyDetectorNode (includes psysmon_redpy adapter-only duration keys,
-# which write_redpy_config() excludes from redpy_settings.cfg).
+# and RedpyDetectorNode (includes psysmon_redpy keys such as winlen_sec and
+# adapter-only duration keys, which write_redpy_config() omits from .cfg).
 TRIGGER_PRESET_KEYS = (
     'trigalg',
     'swin',
@@ -135,7 +139,7 @@ TRIGGER_PRESET_KEYS = (
     'trigon',
     'trigoff',
     'nstac',
-    'winlen',
+    'winlen_sec',
     'samprate',
     'fmin',
     'fmax',
@@ -153,6 +157,98 @@ TRIGGER_PRESET_KEYS = (
 
 # Tag marker used to confirm an SQL EventCatalog is managed by psysmon_redpy.
 REDPY_CATALOG_MARKER = '[psysmon_redpy]'
+
+
+# ---------------------------------------------------------------------------
+# Correlation Window & Native Sampling Rate Helpers
+# ---------------------------------------------------------------------------
+
+def winlen_sec_to_samples(winlen_sec, samprate, min_samples=64):
+    ''' Convert correlation window length [s] to the smallest even PocketFFT
+    fast length >= max(min_samples, round(winlen_sec * samprate)).
+
+    Satisfies all upstream REDPy even-sample invariants (``irfft`` output
+    length, ``start_sample = 1.5 * winlen``, family plot ``2 * winlen``) while
+    delivering full mixed-radix PocketFFT speed and 0.0% duration distortion
+    for standard seismic sampling rates and decimal durations.
+    '''
+    sr = float(samprate)
+    if not np.isfinite(sr) or sr <= 0.0:
+        raise ValueError(f"samprate must be a finite positive number, got {samprate!r}")
+    wsec = float(winlen_sec)
+    if not np.isfinite(wsec) or wsec <= 0.0:
+        raise ValueError(f"winlen_sec must be a finite positive number, got {winlen_sec!r}")
+    min_s = max(2, int(min_samples))
+    if min_s % 2 != 0:
+        min_s += 1
+    raw = max(min_s, int(round(wsec * sr)))
+    n = int(next_fast_len(raw, real=True))
+    while n % 2 != 0:
+        n = int(next_fast_len(n + 1, real=True))
+    return max(min_s, n)
+
+
+def detect_stream_samprate(stream, expected_scnls=None, log=None):
+    ''' Detect the effective native sampling rate [Hz] from an ObsPy Stream.
+
+    Restricts inspection to ``expected_scnls`` (sequence of ``(sta, cha, net, loc)``
+    tuples from ``extract_channel_metadata``) when provided so unselected
+    auxiliary/SOH traces cannot skew the rate. Snaps sub-1e-5 MiniSEED float
+    jitter to exact integers and selects ``min(rates)`` with a warning on
+    heterogeneous multi-rate streams.
+    '''
+    _log = log or logger
+    if stream is None or len(stream) == 0:
+        return None
+
+    expected_set = None
+    if expected_scnls:
+        expected_set = {
+            (
+                str(net or '').strip() or 'XX',
+                str(sta).strip(),
+                normalize_location(loc),
+                str(cha).strip(),
+            )
+            for (sta, cha, net, loc) in expected_scnls
+        }
+
+    rates = []
+    for tr in stream:
+        if tr.stats.npts < 2:
+            continue
+        if expected_set is not None:
+            key = (
+                str(tr.stats.network or '').strip() or 'XX',
+                str(tr.stats.station).strip(),
+                normalize_location(tr.stats.location),
+                str(tr.stats.channel).strip(),
+            )
+            if key not in expected_set:
+                continue
+        sr = float(tr.stats.sampling_rate)
+        if np.isfinite(sr) and sr > 0.0:
+            if abs(sr - round(sr)) < 1e-5:
+                sr = float(round(sr))
+            rates.append(sr)
+
+    if not rates:
+        return None
+
+    min_sr = min(rates)
+    unique_rates = []
+    for r in sorted(rates):
+        if not unique_rates or not np.isclose(r, unique_rates[-1], rtol=1e-5, atol=1e-6):
+            unique_rates.append(r)
+
+    if len(unique_rates) > 1:
+        _log.warning(
+            "Heterogeneous stream sampling rates detected (%s Hz); "
+            "REDPy HDF5 requires a uniform rate -> using lowest rate %.2f Hz.",
+            ', '.join(f"{r:g}" for r in unique_rates),
+            min_sr,
+        )
+    return float(min_sr)
 
 
 # ---------------------------------------------------------------------------
@@ -505,7 +601,10 @@ def save_trigger_preset(filepath, params):
     payload = {}
     for key in TRIGGER_PRESET_KEYS:
         if key in params:
-            payload[key] = params[key]
+            val = params[key]
+            if isinstance(val, float) and np.isfinite(val):
+                val = round(val, 6)
+            payload[key] = val
     parent_dir = os.path.dirname(os.path.abspath(filepath))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
@@ -525,11 +624,16 @@ def load_trigger_preset(filepath):
     return {k: v for k, v in raw.items() if k in TRIGGER_PRESET_KEYS}
 
 
-def resolve_duration_filter_params(pref_source=None, trigger_preset_file=None, log=None):
+def resolve_duration_filter_params(
+    pref_source=None,
+    trigger_preset_file=None,
+    log=None,
+    preset_vals=None,
+):
     ''' Resolve the 9 psysmon_redpy duration-filter parameters with precedence:
       1. ``DURATION_FILTER_DEFAULTS`` (all bounds 0.0 = disabled)
       2. ``pref_source`` (``PreferencesManager`` or ``dict``)
-      3. Optional ``trigger_preset_file`` (.json from TraceDisplay)
+      3. Optional ``preset_vals`` or ``trigger_preset_file`` (.json from TraceDisplay)
     '''
     resolved = dict(DURATION_FILTER_DEFAULTS)
     if pref_source is not None:
@@ -546,14 +650,12 @@ def resolve_duration_filter_params(pref_source=None, trigger_preset_file=None, l
             if val is not None:
                 resolved[key] = val
 
-    if trigger_preset_file and str(trigger_preset_file).strip():
+    loaded_preset = preset_vals
+    if loaded_preset is None and trigger_preset_file and str(trigger_preset_file).strip():
         preset_path = os.path.abspath(str(trigger_preset_file).strip())
         if os.path.isfile(preset_path):
             try:
-                preset_vals = load_trigger_preset(preset_path)
-                for key in DURATION_PRESET_KEYS:
-                    if key in preset_vals and preset_vals[key] is not None:
-                        resolved[key] = preset_vals[key]
+                loaded_preset = load_trigger_preset(preset_path)
             except Exception as exc:
                 if log is not None:
                     log.warning(
@@ -566,6 +668,11 @@ def resolve_duration_filter_params(pref_source=None, trigger_preset_file=None, l
                 "Configured trigger_preset_file does not exist and will be ignored: %s",
                 preset_path,
             )
+
+    if isinstance(loaded_preset, dict):
+        for key in DURATION_PRESET_KEYS:
+            if key in loaded_preset and loaded_preset[key] is not None:
+                resolved[key] = loaded_preset[key]
 
     return normalize_duration_params(resolved)
 
@@ -598,6 +705,8 @@ def write_redpy_config(
     base_config_file=None,
     trigger_preset_file=None,
     extra_overrides=None,
+    detected_samprate=None,
+    skip_redpy_filter=False,
     log=None,
 ):
     ''' Write a validated REDPy ``redpy_settings.cfg`` file to disk.
@@ -609,11 +718,19 @@ def write_redpy_config(
       4. Optional ``trigger_preset_file`` (.json from TraceDisplay)
       5. Authoritative pSysmon-managed fields (paths, ``server``, geometry/SCNL)
 
+    Sampling rate & correlation window resolution:
+      - ``samprate == 0.0`` (default auto mode) resolves to ``detected_samprate``
+        from the actual incoming data stream.
+      - ``winlen_sec`` (default ``10.0 s``) converts dynamically via
+        ``winlen_sec_to_samples(winlen_sec, eff_samprate)`` to an even PocketFFT
+        fast length written strictly as integer ``winlen`` (``winlen_sec`` is
+        never written into ``redpy_settings.cfg``).
+
     Guarantees:
       - Absolute paths for ``outputpath`` (with trailing ``os.sep`` to satisfy
         ``redpy/config.py:266`` raw string concatenation) and ``filename``.
       - Clamped & valid REDPy invariants (``nstac``, ``ncor``, ``teleok``,
-        ``printsta``, Nyquist, and FI passband bounds).
+        ``printsta``, strict ``< Nyquist``, and FI passband bounds).
     '''
     _log = log or logger
     get_val = (
@@ -657,13 +774,14 @@ def write_redpy_config(
                 base_cfg_path,
             )
 
-    # Level 3: GUI preferences from RedpyDetectorNode
+    # Level 3: GUI preferences from RedpyDetectorNode (samprate & winlen_sec
+    # are resolved explicitly below so auto samprate=0.0 and dynamic winlen work cleanly)
     gui_keys = [
         'title', 'groupname', 'nsec', 'minorph', 'maxorph', 'max_famlen',
-        'merge_ratio', 'samprate', 'fmin', 'fmax', 'filomin', 'filomax',
+        'merge_ratio', 'fmin', 'fmax', 'filomin', 'filomax',
         'fiupmin', 'fiupmax', 'trigalg', 'nstac', 'swin', 'lwin', 'trigon',
         'trigoff', 'kurtwin', 'kurtmax', 'kurtfmax', 'oratiomax', 'telefi',
-        'teleok', 'winlen', 'cmin', 'ncor', 'use_nthcor', 'corr_permit',
+        'teleok', 'cmin', 'ncor', 'use_nthcor', 'corr_permit',
         'corr_nrecent', 'corr_nyoungest', 'corr_nlargest', 'printsta',
         'plotformat', 'minplot', 'recplot', 'dybin', 'hrbin', 'occurbin',
         'amplims', 'verbosecatalog',
@@ -685,7 +803,7 @@ def write_redpy_config(
     preserved_template = sorted(set(template_keys) - set(gui_keys) - {
         'outputpath', 'filename', 'server', 'searchdir', 'filepattern',
         'preload', 'nsta', 'station', 'channel', 'network', 'location',
-        'stalats', 'stalons', 'offset',
+        'stalats', 'stalons', 'offset', 'samprate', 'winlen',
     })
     if preserved_template:
         _log.info(
@@ -694,35 +812,81 @@ def write_redpy_config(
         )
 
     # Level 4: Optional TraceDisplay JSON trigger preset
+    preset_vals = {}
+    preset_path = None
+    cfg_applied = {}
+    adapter_only = {}
     if trigger_preset_file and str(trigger_preset_file).strip():
         preset_path = os.path.abspath(str(trigger_preset_file).strip())
         if os.path.isfile(preset_path):
             preset_vals = load_trigger_preset(preset_path)
-            cfg_applied = {}
-            adapter_only = {}
             for key, val in preset_vals.items():
+                if key in ('samprate', 'winlen_sec'):
+                    continue
                 if key in settings:
                     settings[key] = _coerce_redpy_value(key, val)
                     cfg_applied[key] = settings[key]
-                else:
+                elif key in DURATION_PRESET_KEYS:
                     adapter_only[key] = val
-            if cfg_applied:
-                _log.info(
-                    "Applied %d REDPy .cfg trigger/QC preset overrides from %s: %s",
-                    len(cfg_applied),
-                    preset_path,
-                    ', '.join(f"{k}={cfg_applied[k]}" for k in sorted(cfg_applied)),
-                )
-            if adapter_only:
-                _log.info(
-                    "Loaded %d psysmon_redpy duration-filter preset keys (adapter-only, omitted from .cfg): %s",
-                    len(adapter_only),
-                    ', '.join(f"{k}={adapter_only[k]}" for k in sorted(adapter_only)),
-                )
         else:
             _log.warning(
                 "Configured trigger_preset_file does not exist and will be ignored: %s",
                 preset_path,
+            )
+            preset_path = None
+
+    # Resolve effective sampling rate [Hz]: Preset -> GUI -> auto (detected_samprate)
+    preset_sr = preset_vals.get('samprate')
+    pref_sr = get_val('samprate')
+    if preset_sr is not None:
+        eff_sr = float(preset_sr)
+    elif pref_sr is not None:
+        eff_sr = float(pref_sr)
+    else:
+        eff_sr = 0.0
+
+    if eff_sr <= 0.0:
+        if detected_samprate is not None and np.isfinite(float(detected_samprate)) and float(detected_samprate) > 0.0:
+            eff_sr = float(detected_samprate)
+        else:
+            raise ValueError(
+                "Cannot resolve samprate=0.0 (auto native rate) without a valid "
+                "detected_samprate from an input waveform stream."
+            )
+    settings['samprate'] = eff_sr
+    if preset_sr is not None:
+        cfg_applied['samprate'] = eff_sr
+
+    # Resolve effective correlation window [s] -> even PocketFFT fast sample count
+    preset_wsec = preset_vals.get('winlen_sec')
+    pref_wsec = get_val('winlen_sec')
+    if preset_wsec is not None:
+        eff_winlen_sec = float(preset_wsec)
+    elif pref_wsec is not None:
+        eff_winlen_sec = float(pref_wsec)
+    else:
+        eff_winlen_sec = DEFAULT_WINLEN_SEC
+
+    settings['winlen'] = winlen_sec_to_samples(eff_winlen_sec, eff_sr)
+    if preset_wsec is not None:
+        cfg_applied['winlen'] = (
+            f"{settings['winlen']} ({settings['winlen'] / eff_sr:.2f}s "
+            f"from winlen_sec={eff_winlen_sec:g}s)"
+        )
+
+    if preset_path is not None:
+        if cfg_applied:
+            _log.info(
+                "Applied %d REDPy .cfg trigger/QC preset overrides from %s: %s",
+                len(cfg_applied),
+                preset_path,
+                ', '.join(f"{k}={cfg_applied[k]}" for k in sorted(cfg_applied)),
+            )
+        if adapter_only:
+            _log.info(
+                "Loaded %d psysmon_redpy duration-filter preset keys (adapter-only, omitted from .cfg): %s",
+                len(adapter_only),
+                ', '.join(f"{k}={adapter_only[k]}" for k in sorted(adapter_only)),
             )
 
     # Optional programmatic overrides (e.g., from RedpyOutputNode timeline refresh)
@@ -775,10 +939,10 @@ def write_redpy_config(
 
     samprate = float(settings['samprate'])
     nyquist = samprate / 2.0
-    if float(settings['fmax']) > nyquist:
-        new_fmax = max(0.5, nyquist * 0.95)
+    if float(settings['fmax']) >= nyquist:
+        new_fmax = nyquist * 0.95
         _log.warning(
-            "REDPy 'fmax' (%.2f Hz) exceeds Nyquist (%.2f Hz); clamping to %.2f Hz.",
+            "REDPy 'fmax' (%.2f Hz) >= Nyquist (%.2f Hz); clamping to %.2f Hz.",
             settings['fmax'], nyquist, new_fmax,
         )
         settings['fmax'] = new_fmax
@@ -788,6 +952,35 @@ def write_redpy_config(
             "REDPy 'fmin' >= 'fmax'; adjusting fmin to %.3f Hz.",
             settings['fmin'],
         )
+
+    # When REDPy's own bandpass is skipped, expand unused config fmin/fmax
+    # (strictly < Nyquist) to encompass FI bands so upstream config._enforce()
+    # does not clip high-rate FI bands tuned in TraceDisplay.
+    if skip_redpy_filter:
+        fi_vals = [float(settings[k]) for k in ('filomin', 'filomax', 'fiupmin', 'fiupmax')]
+        fi_lo = min(fi_vals)
+        fi_hi = max(fi_vals)
+        max_safe = nyquist * 0.99
+        if fi_hi > float(settings['fmax']):
+            old_fmax = float(settings['fmax'])
+            new_fmax = min(fi_hi, max_safe)
+            if new_fmax > old_fmax:
+                settings['fmax'] = new_fmax
+                _log.info(
+                    "skip_redpy_filter=True: expanded REDPy config fmax from %.2f Hz to %.2f Hz "
+                    "to encompass FI bands without clipping.",
+                    old_fmax, new_fmax,
+                )
+        if 0.0 < fi_lo < float(settings['fmin']):
+            old_fmin = float(settings['fmin'])
+            new_fmin = max(0.01, min(fi_lo, float(settings['fmax']) * 0.9))
+            if new_fmin < old_fmin:
+                settings['fmin'] = new_fmin
+                _log.info(
+                    "skip_redpy_filter=True: expanded REDPy config fmin from %.2f Hz to %.2f Hz "
+                    "to encompass FI bands without clipping.",
+                    old_fmin, new_fmin,
+                )
 
     fmin = float(settings['fmin'])
     fmax = float(settings['fmax'])
@@ -806,6 +999,20 @@ def write_redpy_config(
     if settings['fiupmin'] >= settings['fiupmax']:
         settings['fiupmin'] = fmin + 0.5 * (fmax - fmin)
         settings['fiupmax'] = fmax
+
+    eff_win_sec = float(settings['winlen']) / samprate
+    lo_s = int(float(settings['filomin']) * eff_win_sec)
+    lo_e = int(float(settings['filomax']) * eff_win_sec)
+    up_s = int(float(settings['fiupmin']) * eff_win_sec)
+    up_e = int(float(settings['fiupmax']) * eff_win_sec)
+    if lo_e <= lo_s or up_e <= up_s:
+        _log.warning(
+            "Resolved winlen=%d smp (%.2f s, df=%.3f Hz) has < 1 FFT bin in an FI band "
+            "([%.2f, %.2f] Hz or [%.2f, %.2f] Hz); increase winlen_sec or widen FI bands.",
+            settings['winlen'], eff_win_sec, 1.0 / eff_win_sec,
+            settings['filomin'], settings['filomax'],
+            settings['fiupmin'], settings['fiupmax'],
+        )
 
     if settings['amplims'] not in ('global', 'family'):
         settings['amplims'] = 'global'

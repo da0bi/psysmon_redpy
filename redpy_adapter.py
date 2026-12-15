@@ -228,6 +228,8 @@ def create_psysmon_waveform_adapter(
                 return out
 
             expected_nscls = set(_nscl_list_from_config(detector))
+            target_sr = float(detector.get('samprate'))
+            fmax_cfg = float(detector.get('fmax'))
             sliced = self.stream.slice(starttime=start_time, endtime=end_time)
             for tr in sliced:
                 if tr.stats.npts < 2:
@@ -242,6 +244,20 @@ def create_psysmon_waveform_adapter(
                 if tr_copy.data.dtype.kind in ('i', 'u'):
                     tr_copy.data = tr_copy.data.astype(np.float64)
                 if _nscl_from_trace(tr_copy) in expected_nscls:
+                    src_sr = float(tr_copy.stats.sampling_rate)
+                    if np.isclose(src_sr, target_sr, rtol=1e-5, atol=1e-6):
+                        # Prevent upstream _filter_merge() strict `!=` check from
+                        # triggering full Fourier resampling on MiniSEED float jitter.
+                        tr_copy.stats.sampling_rate = target_sr
+                    elif (not self.skip_redpy_filter) and (src_sr / 2.0 <= fmax_cfg):
+                        logger.warning(
+                            "PsysmonWaveformAdapter: Trace %s sampling_rate=%.2f Hz has "
+                            "Nyquist <= fmax (%.2f Hz); resampling to target_sr=%.2f Hz "
+                            "before REDPy bandpass to avoid filter failure.",
+                            tr_copy.id, src_sr, fmax_cfg, target_sr,
+                        )
+                        tr_copy.resample(target_sr)
+                        tr_copy.stats.sampling_rate = target_sr
                     out.append(tr_copy)
             return out
 

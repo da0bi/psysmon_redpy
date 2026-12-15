@@ -3,7 +3,7 @@
 # This file is part of psysmon_redpy.
 #
 '''
-Comprehensive 15-test automated verification suite for psysmon_redpy.
+Comprehensive 25-test automated verification suite for psysmon_redpy.
 
 Run via:
     PYTHONPATH=/home/db/Software/psysmon:/home/db/Software/REDPy \
@@ -216,7 +216,7 @@ def _configure_fast_detector_node(node, groupname='testgrp', **overrides):
         'oratiomax': 0.25,
         'telefi': -1.5,
         'teleok': 2,
-        'winlen': 256,
+        'winlen_sec': 2.56,
         'cmin': 0.70,
         'ncor': 2,
         'corr_permit': 0.05,
@@ -523,7 +523,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
             'trigon': 2.5,
             'trigoff': 1.5,
             'nstac': 2,
-            'winlen': 256,
+            'winlen_sec': 2.56,
             'show_qc_classification': True,
             'kurtwin': 4.0,
             'kurtmax': 40.0,
@@ -637,7 +637,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
             loaded = load_trigger_preset(pfile)
             self.assertEqual(loaded['trigalg'], 'classicstalta')
             self.assertAlmostEqual(loaded['swin'], 0.5)
-            self.assertEqual(loaded['winlen'], 256)
+            self.assertAlmostEqual(loaded['winlen_sec'], 2.56)
             self.assertNotIn('apply_redpy_bandpass', loaded)
 
     # ------------------------------------------------------------------
@@ -787,7 +787,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
                 'stalons': [11.1, 11.2],
             }
             cfg1, _ = write_redpy_config(
-                pref_source={'groupname': 'exp1', 'winlen': 256, 'samprate': 100.0, 'max_famlen': 2000},
+                pref_source={'groupname': 'exp1', 'winlen_sec': 2.56, 'samprate': 100.0, 'max_famlen': 2000},
                 cfg_path=os.path.join(tmpdir, 'c1.cfg'),
                 h5_path=os.path.join(tmpdir, 'h5', 'exp1.h5'),
                 runs_dir=os.path.join(tmpdir, 'runs'),
@@ -805,7 +805,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
                 'stalons': [11.1, 11.2, 11.3],
             }
             cfg2, _ = write_redpy_config(
-                pref_source={'groupname': 'exp2', 'winlen': 256, 'samprate': 100.0, 'max_famlen': 4000},
+                pref_source={'groupname': 'exp2', 'winlen_sec': 2.56, 'samprate': 100.0, 'max_famlen': 4000},
                 cfg_path=os.path.join(tmpdir, 'c2.cfg'),
                 h5_path=os.path.join(tmpdir, 'h5', 'exp2.h5'),
                 runs_dir=os.path.join(tmpdir, 'runs'),
@@ -841,7 +841,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
         from psysmon_redpy.redpy_detector import RedpyDetectorNode
 
         node = RedpyDetectorNode()
-        node.pref_manager.set_value('winlen', 1024)
+        node.pref_manager.set_value('winlen_sec', 10.24)
         node.pref_manager.set_value('samprate', 100.0)
         node.pref_manager.set_value('lwin', 8.0)
         node.pref_manager.set_value('station_offsets', '0,1.5,3.0')
@@ -2142,7 +2142,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
             'trigon': 2.5,
             'trigoff': 1.5,
             'nstac': 2,
-            'winlen': 256,
+            'winlen_sec': 2.56,
             'show_qc_classification': False,
             'min_trigger_length': 0.0,
             'max_trigger_length': 0.0,
@@ -2424,7 +2424,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
             'trigon': 3.0,
             'trigoff': 1.8,
             'nstac': 2,
-            'winlen': 256,
+            'winlen_sec': 2.56,
             'show_qc_classification': False,
             'env_min_duration': 1.2,
             'env_max_duration': 12.0,
@@ -2502,7 +2502,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
                 'trigon': 3.0,
                 'trigoff': 1.8,
                 'nstac': 2,
-                'winlen': 256,
+                'winlen_sec': 2.56,
                 'samprate': 100.0,
                 'fmin': 1.0,
                 'fmax': 15.0,
@@ -2531,7 +2531,7 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
             _configure_fast_detector_node(
                 det_node,
                 groupname='l2_env',
-                winlen=256,
+                winlen_sec=2.56,
                 samprate=100.0,
                 nsec=180,  # forces sub-window boundary right inside the 25 s tremor!
                 skip_redpy_filter=True,
@@ -2597,6 +2597,732 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
         )
         self.assertEqual(res.stdout.strip(), '', f"Upstream REDPy modified: {res.stdout}")
 
+    # ------------------------------------------------------------------
+    # Test 24: winlen_sec, PocketFFT Snapping & Auto Native samprate=0.0
+    # ------------------------------------------------------------------
+    def test_24_winlen_sec_fast_fft_and_auto_samprate(self):
+        import configparser
+        import unittest.mock as mock
+        from redpy.config import Config
+        from redpy.detector import Detector
+
+        import psysmon
+        import psysmon.core.json_util as json_util
+        import psysmon_redpy.plugins_redpy_trigger as trig_mod
+        import psysmon_redpy.redpy_adapter as adapter_mod
+        from psysmon_redpy.redpy_detector import RedpyDetectorNode
+        from psysmon_redpy.redpy_utils import (
+            DEFAULT_WINLEN_SEC,
+            TRIGGER_PRESET_KEYS,
+            detect_stream_samprate,
+            load_trigger_preset,
+            save_trigger_preset,
+            winlen_sec_to_samples,
+            write_redpy_config,
+        )
+
+        # 1. winlen_sec_to_samples() across standard seismic rates, prime guard & clamps
+        self.assertIn('winlen_sec', TRIGGER_PRESET_KEYS)
+        self.assertNotIn('winlen', TRIGGER_PRESET_KEYS)
+        self.assertAlmostEqual(DEFAULT_WINLEN_SEC, 10.0)
+
+        for sr, expected in (
+            (50.0, 500),
+            (100.0, 1000),
+            (125.0, 1250),
+            (200.0, 2000),
+            (250.0, 2500),
+            (400.0, 4000),
+            (500.0, 5000),
+        ):
+            w = winlen_sec_to_samples(10.0, sr)
+            self.assertEqual(w, expected, f"Expected exact {expected} at {sr} Hz, got {w}")
+            self.assertEqual(w % 2, 0)
+
+        # Odd raw (2.5 s * 250 Hz = 625) -> even PocketFFT fast length 640
+        self.assertEqual(winlen_sec_to_samples(2.5, 250.0), 640)
+        # Prime guard: 7.34 s * 100 Hz = 734 (2 * 367) -> 750
+        self.assertEqual(winlen_sec_to_samples(7.34, 100.0), 750)
+        # Minimum clamp: 0.2 s * 100 Hz = 20 -> 64
+        self.assertEqual(winlen_sec_to_samples(0.2, 100.0), 64)
+        # Validation errors
+        with self.assertRaises(ValueError):
+            winlen_sec_to_samples(10.0, 0.0)
+        with self.assertRaises(ValueError):
+            winlen_sec_to_samples(0.0, 100.0)
+
+        # 2. detect_stream_samprate(): jitter snap, expected_scnls, '' <-> 'XX', heterogeneous min
+        t_det = UTCDateTime('2025-12-20T00:00:00')
+        st_200 = _build_synthetic_stream(t_det, duration=10.0, sr=200.0, stations=('STA1', 'STA2'), seed=2401)
+        self.assertAlmostEqual(detect_stream_samprate(st_200), 200.0)
+
+        # Sub-1e-5 MiniSEED float jitter must snap cleanly without heterogeneous warning
+        st_jit = st_200.copy()
+        st_jit[1].stats.sampling_rate = 199.99999998
+        log_det = logging.getLogger('test_24_detect')
+        h_det = _ListLogHandler()
+        log_det.setLevel(logging.INFO)
+        log_det.addHandler(h_det)
+        try:
+            sr_jit = detect_stream_samprate(st_jit, log=log_det)
+            self.assertAlmostEqual(sr_jit, 200.0, places=6)
+            self.assertEqual(len(h_det.messages), 0, f"Unexpected warning on jitter: {h_det.messages}")
+
+            # Unselected 10 Hz SOH trace must be ignored when expected_scnls is provided
+            tr_soh = Trace(
+                data=np.ones(100, dtype=np.float64),
+                header={
+                    'network': 'XX', 'station': 'STA1', 'location': '00',
+                    'channel': 'SOH', 'starttime': t_det, 'sampling_rate': 10.0,
+                },
+            )
+            tr_deg = Trace(
+                data=np.ones(1, dtype=np.float64),  # npts < 2 must be ignored
+                header={
+                    'network': 'XX', 'station': 'STA1', 'location': '00',
+                    'channel': 'EHZ', 'starttime': t_det, 'sampling_rate': 10.0,
+                },
+            )
+            st_with_soh = st_200.copy() + Stream([tr_soh, tr_deg])
+            expected = [('STA1', 'EHZ', 'XX', '00'), ('STA2', 'EHZ', 'XX', '00')]
+            self.assertAlmostEqual(
+                detect_stream_samprate(st_with_soh, expected_scnls=expected, log=log_det),
+                200.0,
+            )
+
+            # Empty network '' <-> 'XX' normalization
+            st_empty_net = st_200.copy()
+            for tr in st_empty_net:
+                tr.stats.network = ''
+            self.assertAlmostEqual(
+                detect_stream_samprate(st_empty_net, expected_scnls=expected, log=log_det),
+                200.0,
+            )
+
+            # Heterogeneous matching streams -> returns min(rates) with WARNING
+            st_het = Stream([
+                _build_synthetic_stream(t_det, duration=10.0, sr=100.0, stations=('STA1',), seed=2402)[0],
+                _build_synthetic_stream(t_det, duration=10.0, sr=200.0, stations=('STA2',), seed=2403)[0],
+            ])
+            sr_het = detect_stream_samprate(st_het, expected_scnls=expected, log=log_det)
+            self.assertAlmostEqual(sr_het, 100.0)
+            self.assertTrue(
+                any('heterogeneous' in m.lower() for m in h_det.messages),
+                f"Expected heterogeneous rate warning, got {h_det.messages}",
+            )
+        finally:
+            log_det.removeHandler(h_det)
+        self.assertIsNone(detect_stream_samprate(Stream()))
+
+        # 3. TraceDisplay compute_network_triggers_and_qc() on 200/250/400 Hz, mixed-rate,
+        #    outage station (zero-copy QC), and O(W) _gap_check_triggers()
+        for sr_td, exp_w in ((200.0, 500), (250.0, 640), (400.0, 1000)):
+            st_td = _build_synthetic_stream(
+                t_det, duration=120.0, sr=sr_td, stations=('STA1', 'STA2', 'STA3'),
+                family1_offsets=(45.0, 80.0), seed=2410 + int(sr_td),
+            )
+            td_params = {
+                'apply_redpy_bandpass': False,
+                'samprate': 0.0,
+                'trigalg': 'classicstalta',
+                'swin': 0.5,
+                'lwin': 5.0,
+                'trigon': 2.5,
+                'trigoff': 1.5,
+                'nstac': 2,
+                'winlen_sec': 2.5,
+                'show_qc_classification': True,
+                'kurtwin': 4.0,
+                'kurtmax': 80.0,
+                'kurtfmax': 150.0,
+                'oratiomax': 0.25,
+                'filomin': 1.0,
+                'filomax': 2.5,
+                'fiupmin': 5.0,
+                'fiupmax': 10.0,
+                'telefi': -1.5,
+                'teleok': 2,
+                'enforce_edge_margin': False,
+            }
+            res_td = trig_mod.compute_network_triggers_and_qc(st_td, td_params)
+            self.assertAlmostEqual(res_td['effective_samprate'], sr_td)
+            self.assertEqual(res_td['effective_winlen'], exp_w)
+            self.assertAlmostEqual(res_td['effective_winlen_sec'], exp_w / sr_td, places=6)
+            self.assertGreaterEqual(len(res_td['network_triggers']), 2)
+            for nt in res_td['network_triggers']:
+                self.assertAlmostEqual(nt['win_end'] - nt['win_start'], exp_w / sr_td, places=5)
+                self.assertTrue(np.isfinite(nt['mean_fi']))
+
+        # Mixed-rate (100 Hz + 200 Hz + 200 Hz) + Outage station (STA3 absent around trigger)
+        st_mix = Stream([
+            _build_synthetic_stream(
+                t_det, duration=120.0, sr=100.0, stations=('STA1',),
+                family1_offsets=(50.0,), seed=2420,
+            )[0],
+            _build_synthetic_stream(
+                t_det, duration=120.0, sr=200.0, stations=('STA2',),
+                family1_offsets=(50.0,), seed=2421,
+            )[0],
+            # STA3 only covers [0, 20 s] -> completely absent at t=50 s!
+            _build_synthetic_stream(
+                t_det, duration=20.0, sr=200.0, stations=('STA3',), seed=2422,
+            )[0],
+        ])
+        res_mix = trig_mod.compute_network_triggers_and_qc(st_mix, td_params)
+        self.assertAlmostEqual(res_mix['effective_samprate'], 100.0)
+        self.assertGreaterEqual(len(res_mix['network_triggers']), 1)
+        self.assertTrue(np.isfinite(res_mix['network_triggers'][0]['mean_fi']))
+
+        # O(W) _gap_check_triggers() rejects pre-trigger zero and >20% window zeros
+        st_gap = _build_synthetic_stream(t_det, duration=60.0, sr=100.0, stations=('STA1', 'STA2'), seed=2425)
+        for tr in st_gap:
+            tr.data[np.abs(tr.data) < 1e-9] = 1.0  # ensure clean non-zero background
+        # Inject pre-trigger zero inside [trig - 0.01*W, trig] before t=15 s,
+        # and >20% zero gap inside t=35 s window on both stations
+        for tr in st_gap:
+            tr.data[int(14.99 * 100)] = 0.0
+            tr.data[int(35.0 * 100):int(36.0 * 100)] = 0.0
+        gap_ids = [tr.id for tr in st_gap]
+        kept_trigs = trig_mod._gap_check_triggers(
+            [
+                {'time': t_det + 15.0, 'trace_ids': gap_ids},
+                {'time': t_det + 25.0, 'trace_ids': gap_ids},
+                {'time': t_det + 35.0, 'trace_ids': gap_ids},
+            ],
+            st_gap,
+            winlen_sec=2.56,
+            nstac=2,
+        )
+        self.assertEqual([t['time'] for t in kept_trigs], [t_det + 25.0])
+
+        # 4. RedpyTriggerView defaults, _prepare_preset_params & _log_analysis_summary
+        if psysmon.wx_available:
+            plugin = trig_mod.RedpyTriggerView()
+            self.assertAlmostEqual(plugin.pref_manager.get_value('winlen_sec'), 10.0)
+            self.assertAlmostEqual(plugin.pref_manager.get_value('samprate'), 0.0)
+            plugin.pref_manager.set_value('winlen_sec', 6.5)
+
+            # Filter Preview unchecked -> omit samprate/fmin/fmax, keep winlen_sec
+            plugin.pref_manager.set_value('apply_redpy_bandpass', False)
+            p_off = plugin._prepare_preset_params()
+            self.assertAlmostEqual(p_off['winlen_sec'], 6.5)
+            for k in ('samprate', 'fmin', 'fmax'):
+                self.assertNotIn(k, p_off)
+
+            # Filter Preview checked -> include samprate/fmin/fmax & winlen_sec
+            plugin.pref_manager.set_value('apply_redpy_bandpass', True)
+            plugin.pref_manager.set_value('samprate', 200.0)
+            p_on = plugin._prepare_preset_params()
+            self.assertAlmostEqual(p_on['samprate'], 200.0)
+            self.assertIn('fmin', p_on)
+            self.assertIn('fmax', p_on)
+
+            # _log_analysis_summary emits concise INFO line
+            h_plg = _ListLogHandler()
+            prev_plg_lvl = plugin.logger.level
+            plugin.logger.setLevel(logging.INFO)
+            plugin.logger.addHandler(h_plg)
+            try:
+                plugin._log_analysis_summary({
+                    'network_triggers': [{'time': t_det}],
+                    'effective_samprate': 250.0,
+                    'effective_winlen': 2500,
+                    'effective_winlen_sec': 10.0,
+                })
+                joined_plg = '\n'.join(h_plg.messages)
+                self.assertIn('1 triggers', joined_plg)
+                self.assertIn('fs=250.00 Hz', joined_plg)
+                self.assertIn('winlen=2500 smp', joined_plg)
+            finally:
+                plugin.logger.removeHandler(h_plg)
+                plugin.logger.setLevel(prev_plg_lvl)
+
+        # 5. write_redpy_config(): auto samprate validation, strict Nyquist clamp,
+        #    Option A skip_redpy_filter FI expansion, FI bin resolution warning, pure .cfg
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chan_meta = {
+                'nsta': 2,
+                'station': ['S1', 'S2'],
+                'channel': ['EHZ', 'EHZ'],
+                'network': ['XX', 'XX'],
+                'location': ['00', '00'],
+                'stalats': [47.1, 47.2],
+                'stalons': [11.1, 11.2],
+            }
+            # samprate=0.0 without detected_samprate raises ValueError
+            with self.assertRaises(ValueError):
+                write_redpy_config(
+                    pref_source={'samprate': 0.0, 'winlen_sec': 10.0},
+                    cfg_path=os.path.join(tmpdir, 'err.cfg'),
+                    h5_path=os.path.join(tmpdir, 'err.h5'),
+                    runs_dir=os.path.join(tmpdir, 'runs'),
+                    groupname='err',
+                    channel_meta=chan_meta,
+                )
+
+            # 250 Hz auto + winlen_sec=10.0 -> winlen=2500, zero 'winlen_sec' in .cfg
+            cfg_250, written_250 = write_redpy_config(
+                pref_source={'samprate': 0.0, 'winlen_sec': 10.0},
+                cfg_path=os.path.join(tmpdir, 'sr250.cfg'),
+                h5_path=os.path.join(tmpdir, 'sr250.h5'),
+                runs_dir=os.path.join(tmpdir, 'runs'),
+                groupname='sr250',
+                channel_meta=chan_meta,
+                detected_samprate=250.0,
+            )
+            self.assertAlmostEqual(written_250['samprate'], 250.0)
+            self.assertEqual(written_250['winlen'], 2500)
+            parser = configparser.ConfigParser()
+            parser.read(cfg_250, encoding='utf-8-sig')
+            self.assertNotIn('winlen_sec', set(parser.options('Settings')))
+            self.assertEqual(Config(cfg_250).get('winlen'), 2500)
+
+            # 20 Hz strict-Nyquist guard: fmax=10.0 >= Nyquist(10.0) -> 9.5 Hz
+            _, written_20 = write_redpy_config(
+                pref_source={'samprate': 0.0, 'winlen_sec': 10.0, 'fmin': 1.0, 'fmax': 10.0, 'fiupmax': 10.0},
+                cfg_path=os.path.join(tmpdir, 'sr20.cfg'),
+                h5_path=os.path.join(tmpdir, 'sr20.h5'),
+                runs_dir=os.path.join(tmpdir, 'runs'),
+                groupname='sr20',
+                channel_meta=chan_meta,
+                detected_samprate=20.0,
+            )
+            self.assertAlmostEqual(written_20['fmax'], 9.5, places=4)
+            self.assertLessEqual(written_20['fiupmax'], 9.5 + 1e-6)
+
+            # Option A: skip_redpy_filter=True expands unused fmin/fmax for high-rate FI bands
+            log_cfg = logging.getLogger('test_24_cfg')
+            h_cfg = _ListLogHandler()
+            log_cfg.setLevel(logging.INFO)
+            log_cfg.addHandler(h_cfg)
+            try:
+                _, written_opt_a = write_redpy_config(
+                    pref_source={
+                        'samprate': 0.0, 'winlen_sec': 5.0,
+                        'fmin': 1.0, 'fmax': 10.0,
+                        'filomin': 0.5, 'filomax': 3.0, 'fiupmin': 8.0, 'fiupmax': 30.0,
+                    },
+                    cfg_path=os.path.join(tmpdir, 'opt_a.cfg'),
+                    h5_path=os.path.join(tmpdir, 'opt_a.h5'),
+                    runs_dir=os.path.join(tmpdir, 'runs'),
+                    groupname='opt_a',
+                    channel_meta=chan_meta,
+                    detected_samprate=400.0,
+                    skip_redpy_filter=True,
+                    log=log_cfg,
+                )
+                self.assertAlmostEqual(written_opt_a['fmin'], 0.5)
+                self.assertAlmostEqual(written_opt_a['fmax'], 30.0)
+                self.assertAlmostEqual(written_opt_a['filomin'], 0.5)
+                self.assertAlmostEqual(written_opt_a['fiupmax'], 30.0)
+                self.assertTrue(any('skip_redpy_filter=true' in m.lower() for m in h_cfg.messages))
+
+                # Compare skip_redpy_filter=False -> still clamps fiupmax to active fmax=10.0
+                _, written_no_skip = write_redpy_config(
+                    pref_source={
+                        'samprate': 0.0, 'winlen_sec': 5.0,
+                        'fmin': 1.0, 'fmax': 10.0,
+                        'filomin': 0.5, 'filomax': 3.0, 'fiupmin': 8.0, 'fiupmax': 30.0,
+                    },
+                    cfg_path=os.path.join(tmpdir, 'no_skip.cfg'),
+                    h5_path=os.path.join(tmpdir, 'no_skip.h5'),
+                    runs_dir=os.path.join(tmpdir, 'runs'),
+                    groupname='no_skip',
+                    channel_meta=chan_meta,
+                    detected_samprate=400.0,
+                    skip_redpy_filter=False,
+                    log=log_cfg,
+                )
+                self.assertAlmostEqual(written_no_skip['fmax'], 10.0)
+                self.assertAlmostEqual(written_no_skip['fiupmax'], 10.0)
+
+                # FI FFT-bin resolution warning for very short winlen_sec
+                # (winlen=64 @ 100 Hz -> 0.64 s, int(1.6*0.64)==int(2.5*0.64)==1 -> 0 bins!)
+                h_cfg.records.clear()
+                write_redpy_config(
+                    pref_source={
+                        'samprate': 0.0, 'winlen_sec': 0.5,
+                        'fmin': 1.0, 'fmax': 10.0,
+                        'filomin': 1.6, 'filomax': 2.5, 'fiupmin': 5.0, 'fiupmax': 10.0,
+                    },
+                    cfg_path=os.path.join(tmpdir, 'fi_warn.cfg'),
+                    h5_path=os.path.join(tmpdir, 'fi_warn.h5'),
+                    runs_dir=os.path.join(tmpdir, 'runs'),
+                    groupname='fi_warn',
+                    channel_meta=chan_meta,
+                    detected_samprate=100.0,
+                    log=log_cfg,
+                )
+                self.assertTrue(
+                    any('fft bin' in m.lower() for m in h_cfg.messages),
+                    f"Expected FI FFT bin resolution warning, got {h_cfg.messages}",
+                )
+            finally:
+                log_cfg.removeHandler(h_cfg)
+
+        # 6. Live RedpyDetectorNode end-to-end backfills with default samprate=0.0 (auto)
+        stations = ('STA1', 'STA2', 'STA3')
+        channels = _make_mock_channels(stations)
+
+        # Default preferences check + Pickle & CollectionFileEncoder round-trip
+        fresh_node = RedpyDetectorNode()
+        self.assertAlmostEqual(fresh_node.pref_manager.get_value('samprate'), 0.0)
+        self.assertAlmostEqual(fresh_node.pref_manager.get_value('winlen_sec'), 10.0)
+        fresh_node.pref_manager.set_value('winlen_sec', 7.5)
+        unpickled = pickle.loads(pickle.dumps(fresh_node))
+        self.assertAlmostEqual(unpickled.pref_manager.get_value('samprate'), 0.0)
+        self.assertAlmostEqual(unpickled.pref_manager.get_value('winlen_sec'), 7.5)
+        encoded = json.dumps(fresh_node, cls=json_util.CollectionFileEncoder)
+        self.assertNotIn('MISSING CONVERTER', encoded)
+        decoded = json.loads(encoded, cls=json_util.get_collection_decoder('1.0.0'))
+        self.assertAlmostEqual(decoded.pref_manager.get_value('samprate'), 0.0)
+        self.assertAlmostEqual(decoded.pref_manager.get_value('winlen_sec'), 7.5)
+
+        # 6a. 200 Hz auto backfill + MiniSEED jitter trace (199.99999998 Hz):
+        #     verifies HDF5 samprate=200.0, winlen=500, family formed, and NO Trace.resample call!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            t0 = UTCDateTime('2025-12-21T00:00:00')
+            t1 = t0 + 600.0
+            st_200_run = _build_synthetic_stream(
+                t0 - 30.0, duration=660.0, sr=200.0, stations=stations,
+                family1_offsets=(120.0, 260.0, 420.0), seed=2430,
+            )
+            st_200_run[1].stats.sampling_rate = 199.99999998
+
+            node_200 = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                node_200,
+                groupname='auto200',
+                samprate=0.0,
+                winlen_sec=2.5,
+                skip_redpy_filter=False,
+                generate_outputs=False,
+                export_result_bag=False,
+            )
+            with mock.patch.object(Trace, 'resample', wraps=Trace.resample) as spy_resample:
+                node_200.initialize()
+                node_200.execute(stream=st_200_run, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+                cfg_200 = node_200._cfg_path
+                node_200.cleanup()
+                self.assertEqual(
+                    spy_resample.call_count, 0,
+                    "MiniSEED clock jitter must snap without triggering Fourier Trace.resample()",
+                )
+
+            det_200 = Detector(configfile=cfg_200, verbose=False, opened=True)
+            try:
+                self.assertAlmostEqual(det_200.get('samprate'), 200.0)
+                self.assertEqual(det_200.get('winlen'), 500)
+                self.assertGreaterEqual(len(det_200), 1)
+            finally:
+                det_200.close()
+
+        # 6b. 250 Hz auto backfill (winlen_sec=2.5 -> 625 -> 640), _cached_timing_params,
+        #     pre-Window-1 upper-bound buffer, and resume_existing pre-Window-1 .cfg read!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            t0 = UTCDateTime('2025-12-22T00:00:00')
+            t1 = t0 + 600.0
+            st_250_run = _build_synthetic_stream(
+                t0 - 30.0, duration=660.0, sr=250.0, stations=stations,
+                family1_offsets=(120.0, 260.0, 420.0), seed=2440,
+            )
+
+            node_250 = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                node_250,
+                groupname='auto250',
+                samprate=0.0,
+                winlen_sec=2.5,
+                lwin=5.0,
+                generate_outputs=False,
+                export_result_bag=False,
+            )
+            # Before Window 1: auto mode uses upper-bound >= 3.0 * max(2.5*1.12, 3.2) + 5.0
+            pre_before = node_250.post_stream_length
+            self.assertGreaterEqual(pre_before, 3.0 * 3.2 + 5.0 - 1e-6)
+
+            node_250.initialize()
+            try:
+                node_250.execute(stream=st_250_run, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+                cached_tp = node_250._cached_timing_params
+                cfg_250 = node_250._cfg_path
+            finally:
+                node_250.cleanup()
+
+            self.assertIsNotNone(cached_tp)
+            for got_v, exp_v in zip(cached_tp, (7.68, 3.84, 5.0, 0.0, 0.0, 0.0)):
+                self.assertAlmostEqual(got_v, exp_v, places=6)
+
+            det_250 = Detector(configfile=cfg_250, verbose=False, opened=True)
+            try:
+                self.assertAlmostEqual(det_250.get('samprate'), 250.0)
+                self.assertEqual(det_250.get('winlen'), 640)
+                self.assertGreaterEqual(len(det_250), 1)
+            finally:
+                det_250.close()
+
+            # Verify resume_existing reads winlen=640, samprate=250.0 from .cfg BEFORE Window 1
+            node_res = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                node_res,
+                groupname='auto250',
+                run_mode='resume_existing',
+                existing_redpy_dir=tmpdir,
+                samprate=0.0,
+                winlen_sec=10.0,  # deliberately different from saved .cfg
+                lwin=8.0,
+                generate_outputs=False,
+                export_result_bag=False,
+            )
+            res_tp = node_res._effective_timing_params()
+            for got_v, exp_v in zip(res_tp, (7.68, 3.84, 5.0, 0.0, 0.0, 0.0)):
+                self.assertAlmostEqual(got_v, exp_v, places=6)
+
+        # 6c. Late lower-rate (50 Hz) station appearing in Window 2 when fmax=30.0 Hz
+        #     and skip_redpy_filter=False must resample cleanly with WARNING (no butter crash!)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project = _make_mock_project(
+                [('STA1', '00', 47.1, 11.1), ('STA2', '00', 47.2, 11.2), ('STA3', '00', 47.3, 11.3)],
+                data_dir=tmpdir,
+            )
+            t0 = UTCDateTime('2025-12-23T00:00:00')
+            t1 = t0 + 300.0
+            t2 = t1 + 300.0
+            st_w1 = _build_synthetic_stream(
+                t0 - 30.0, duration=360.0, sr=200.0, stations=('STA1', 'STA2'),
+                family1_offsets=(100.0, 200.0), seed=2450,
+            )
+            st_w2_hi = _build_synthetic_stream(
+                t1 - 30.0, duration=360.0, sr=200.0, stations=('STA1', 'STA2'),
+                family1_offsets=(100.0, 200.0), seed=2451,
+            )
+            st_w2_lo = _build_synthetic_stream(
+                t1 - 30.0, duration=360.0, sr=50.0, stations=('STA3',),
+                family1_offsets=(100.0, 200.0), seed=2452,
+            )
+            st_w2 = st_w2_hi + st_w2_lo
+
+            node_late = RedpyDetectorNode(project=project)
+            _configure_fast_detector_node(
+                node_late,
+                groupname='late_sr',
+                samprate=0.0,
+                winlen_sec=2.5,
+                fmin=1.0,
+                fmax=30.0,
+                fiupmax=30.0,
+                skip_redpy_filter=False,
+                generate_outputs=False,
+                export_result_bag=False,
+            )
+            h_adp = _ListLogHandler()
+            adapter_mod.logger.addHandler(h_adp)
+            try:
+                node_late.initialize()
+                node_late.execute(stream=st_w1, process_limits=(t0, t1), channels=channels, output_dir=tmpdir)
+                node_late.execute(stream=st_w2, process_limits=(t1, t2), channels=channels, output_dir=tmpdir)
+                node_late.cleanup()
+                self.assertTrue(
+                    any('nyquist <= fmax' in m.lower() for m in h_adp.messages),
+                    f"Expected late lower-rate station resample warning, got {h_adp.messages}",
+                )
+            finally:
+                adapter_mod.logger.removeHandler(h_adp)
+
+    # ------------------------------------------------------------------
+    # Test 25: TraceDisplay JSON Trigger Preset Import & Flush Polish
+    # ------------------------------------------------------------------
+    def test_25_tracedisplay_preset_import(self):
+        import psysmon
+        import psysmon_redpy.plugins_redpy_trigger as trig_mod
+        from psysmon_redpy.redpy_utils import load_trigger_preset, save_trigger_preset
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. save_trigger_preset rounds FloatSpin IEEE-754 stepping noise cleanly
+            p_round = os.path.join(tmpdir, 'rounded.json')
+            save_trigger_preset(p_round, {
+                'swin': 0.49999999999999994,
+                'trigon': 2.4000000000000004,
+                'delete_long_trigger': True,
+                'nstac': 3,
+            })
+            with open(p_round, 'r', encoding='utf-8') as fp:
+                raw_saved = json.load(fp)
+            self.assertEqual(raw_saved['swin'], 0.5)
+            self.assertEqual(raw_saved['trigon'], 2.4)
+            self.assertIs(raw_saved['delete_long_trigger'], True)
+            self.assertEqual(raw_saved['nstac'], 3)
+
+            if not psysmon.wx_available:
+                return
+
+            plugin = trig_mod.RedpyTriggerView()
+            # Verify Load Trigger Preset ActionItem is registered in Display & Actions
+            action_names = [
+                item.name
+                for page in plugin.pref_manager.pages
+                for grp in page.groups
+                for item in grp.items
+            ]
+            self.assertIn('load_preset', action_names)
+            self.assertIn('save_preset', action_names)
+
+            # Customize display-only toggles so we prove preset import preserves them
+            plugin.pref_manager.set_value('show_qc_labels', True)
+            plugin.pref_manager.set_value('y_scale', 'log')
+            plugin.pref_manager.set_value('show_corr_window', False)
+            self.assertFalse(plugin.pref_manager.get_value('apply_redpy_bandpass'))
+
+            # Track active-view redraw calls
+            redraw_calls = []
+            plugin.active = True
+            plugin.parent = SimpleNamespace(
+                project=SimpleNamespace(projectDir=tmpdir),
+                displayManager=object(),
+                dataManager=object(),
+            )
+            plugin.plot = lambda dm, data: redraw_calls.append((dm, data))
+
+            # 2. Full filter preset (with fmin/fmax/samprate) -> flips apply_redpy_bandpass=True & redraws
+            full_preset_path = os.path.join(tmpdir, 'stickslip_400hz.json')
+            save_trigger_preset(full_preset_path, {
+                'trigalg': 'recstalta',
+                'swin': 0.5,
+                'lwin': 6.0,
+                'trigon': 2.4,
+                'trigoff': 1.4,
+                'nstac': 3,
+                'winlen_sec': 2.0,
+                'samprate': 0.0,
+                'fmin': 1.0,
+                'fmax': 50.0,
+                'filomin': 2.0,
+                'filomax': 6.0,
+                'fiupmin': 10.0,
+                'fiupmax': 30.0,
+                'kurtwin': 3.0,
+                'kurtmax': 150.0,
+                'kurtfmax': 300.0,
+                'oratiomax': 0.45,
+                'telefi': -1.5,
+                'teleok': 3,
+                'min_trigger_length': 0.2,
+                'max_trigger_length': 10.0,
+                'delete_long_trigger': False,
+                'env_min_duration': 0.5,
+                'env_max_duration': 15.0,
+                'env_snr_factor': 2.2,
+                'env_smooth_sec': 0.2,
+                'env_gap_tolerance_sec': 1.5,
+                'env_noise_pre_sec': 8.0,
+            })
+            applied_full = plugin.load_preset_file(full_preset_path)
+            self.assertEqual(len(applied_full), 29)
+            self.assertTrue(plugin.pref_manager.get_value('apply_redpy_bandpass'))
+            self.assertEqual(plugin.pref_manager.get_value('trigalg'), 'recstalta')
+            self.assertAlmostEqual(plugin.pref_manager.get_value('winlen_sec'), 2.0)
+            self.assertAlmostEqual(plugin.pref_manager.get_value('fmax'), 50.0)
+            self.assertAlmostEqual(plugin.pref_manager.get_value('samprate'), 0.0)
+            self.assertAlmostEqual(plugin.pref_manager.get_value('oratiomax'), 0.45)
+            self.assertFalse(plugin.pref_manager.get_value('delete_long_trigger'))
+            self.assertAlmostEqual(plugin.pref_manager.get_value('env_max_duration'), 15.0)
+            # Display toggles untouched
+            self.assertTrue(plugin.pref_manager.get_value('show_qc_labels'))
+            self.assertEqual(plugin.pref_manager.get_value('y_scale'), 'log')
+            self.assertFalse(plugin.pref_manager.get_value('show_corr_window'))
+            # Session dialog memory & active redraw
+            self.assertEqual(plugin._get_preset_dialog_defaults(), (tmpdir, 'stickslip_400hz.json'))
+            self.assertEqual(len(redraw_calls), 1)
+
+            # 3. Partial ProcessingStack preset (no fmin/fmax/samprate, omits env_max_duration):
+            #    flips apply_redpy_bandpass=False, updates present keys, preserves omitted keys!
+            plugin.active = False  # inactive view must NOT trigger redraw
+            pstack_path = os.path.join(tmpdir, 'pstack_partial.json')
+            with open(pstack_path, 'w', encoding='utf-8') as fp:
+                json.dump({'trigon': 2.8, 'trigoff': 1.6, 'winlen_sec': 3.5}, fp)
+            applied_partial = plugin.load_preset_file(pstack_path)
+            self.assertEqual(set(applied_partial), {'trigon', 'trigoff', 'winlen_sec'})
+            self.assertFalse(plugin.pref_manager.get_value('apply_redpy_bandpass'))
+            self.assertAlmostEqual(plugin.pref_manager.get_value('trigon'), 2.8)
+            self.assertAlmostEqual(plugin.pref_manager.get_value('winlen_sec'), 3.5)
+            # Omitted keys remain untouched per approved spec
+            self.assertAlmostEqual(plugin.pref_manager.get_value('env_max_duration'), 15.0)
+            self.assertEqual(plugin.pref_manager.get_value('trigalg'), 'recstalta')
+            # Inactive view did not call plot again
+            self.assertEqual(len(redraw_calls), 1)
+
+            # 4. Type coercion, clamping, bool rejection & unrelated JSON rejection
+            applied_edge = plugin.apply_preset_dict({
+                'nstac': 4.0,                 # float -> int(4)
+                'swin': 0.001,                # below limit 0.05 -> clamps to 0.05
+                'trigon': True,               # bool rejected for float_spin!
+                'trigalg': 'not_an_alg',      # invalid choice rejected!
+                'delete_long_trigger': True,
+            })
+            self.assertEqual(plugin.pref_manager.get_value('nstac'), 4)
+            self.assertIsInstance(plugin.pref_manager.get_value('nstac'), int)
+            self.assertAlmostEqual(plugin.pref_manager.get_value('swin'), 0.05)
+            self.assertAlmostEqual(plugin.pref_manager.get_value('trigon'), 2.8)  # unchanged
+            self.assertEqual(plugin.pref_manager.get_value('trigalg'), 'recstalta')  # unchanged
+            self.assertTrue(plugin.pref_manager.get_value('delete_long_trigger'))
+            self.assertIn('nstac', applied_edge)
+            self.assertNotIn('trigon', applied_edge)
+            self.assertNotIn('trigalg', applied_edge)
+
+            # Unrelated JSON (0 recognized REDPy keys, e.g., collection file) raises ValueError cleanly
+            bad_path = os.path.join(tmpdir, 'unrelated_collection.json')
+            with open(bad_path, 'w', encoding='utf-8') as fp:
+                json.dump({'collection': {'name': 'test'}, 'file_version': '1.0.0'}, fp)
+            with self.assertRaises(ValueError):
+                plugin.load_preset_file(bad_path)
+            # Existing values unaffected by rejected import
+            self.assertAlmostEqual(plugin.pref_manager.get_value('winlen_sec'), 3.5)
+
+            # 5. _flush_pending_gui_edits() commits modified FloatSpin mock before export
+            swin_item = plugin.pref_manager.get_item('swin')[0]
+
+            class _MockTextCtrl:
+                def __init__(self):
+                    self.modified = True
+                def IsModified(self):
+                    return self.modified
+
+            class _MockFloatSpin:
+                def __init__(self):
+                    self._textctrl = _MockTextCtrl()
+                    self.val = 0.05
+                def SyncSpinToText(self, send_event=True, force_valid=True):
+                    self.val = 0.35
+                    self._textctrl.modified = False
+                def GetValue(self):
+                    return self.val
+
+            class _MockField:
+                def __init__(self, item):
+                    self.pref_item = item
+                    self.controlElement = _MockFloatSpin()
+                def setPrefValue(self):
+                    self.pref_item.value = self.controlElement.GetValue()
+
+            mock_field = _MockField(swin_item)
+            swin_item.gui_element.append(mock_field)
+            try:
+                plugin._flush_pending_gui_edits()
+                self.assertAlmostEqual(plugin.pref_manager.get_value('swin'), 0.35)
+                self.assertFalse(mock_field.controlElement._textctrl.IsModified())
+            finally:
+                swin_item.gui_element.remove(mock_field)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+

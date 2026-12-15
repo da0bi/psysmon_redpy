@@ -35,9 +35,13 @@ from psysmon_redpy.redpy_duration import (
     validate_duration_bounds,
 )
 from psysmon_redpy.redpy_utils import (
+    DEFAULT_WINLEN_SEC,
     TRIGGER_PRESET_KEYS,
+    detect_stream_samprate,
+    load_trigger_preset,
     normalize_location,
     save_trigger_preset,
+    winlen_sec_to_samples,
 )
 
 if psysmon.wx_available:
@@ -58,14 +62,14 @@ def _unmask_and_prepare_stream(
     apply_redpy_bandpass=False,
     fmin=1.0,
     fmax=10.0,
-    samprate=100.0,
+    samprate=0.0,
 ):
     ''' Prepare a copy of ``stream`` for REDPy STA/LTA & coincidence trigger.
 
     Safely splits/unmasks ``np.ma.MaskedArray`` traces (preserving zero gaps)
     and optionally applies REDPy's exact ``_filter_merge`` conditioning
     (detrend -> merge fill_value=0 -> 2-corner zero-phase bandpass -> restore
-    zeros -> resample).
+    zeros -> optional resample when ``samprate > 0``).
     '''
     work = Stream()
     if stream is None or len(stream) == 0:
@@ -103,11 +107,12 @@ def _unmask_and_prepare_stream(
                 corners=2,
                 zerophase=True,
             )
+        target_sr = 0.0 if samprate is None else float(samprate)
         for i, tr in enumerate(work):
             if len(zeros[i]) > 0:
                 tr.data[zeros[i]] = 0.0
-            if not np.isclose(tr.stats.sampling_rate, float(samprate), rtol=1e-5):
-                tr.resample(float(samprate))
+            if target_sr > 0.0 and not np.isclose(tr.stats.sampling_rate, target_sr, rtol=1e-5):
+                tr.resample(target_sr)
     else:
         work = work.merge(method=1, fill_value=0.0)
 
@@ -119,22 +124,41 @@ def compute_redpy_cft(trace, trigalg='classicstalta', swin=0.7, lwin=8.0):
     return compute_obspy_cft(trace, trigalg=trigalg, swin=swin, lwin=lwin)
 
 
-def _gap_check_triggers(triggers, stream, winlen, samprate, nstac):
-    ''' Exact port of ``redpy.waveform._gap_check()`` (lines 502-524). '''
-    winstart = 0.01 * winlen / samprate
-    winend = 0.99 * winlen / samprate
+def _gap_check_triggers(triggers, stream, winlen_sec, nstac):
+    ''' Exact port of ``redpy.waveform._gap_check()`` (lines 502-524),
+    per-trace sampling-rate aware and using O(W) zero counting.
+    '''
+    if not triggers:
+        return []
+
+    trace_win_meta = []
+    for waves in stream:
+        tr_sr = float(waves.stats.sampling_rate)
+        if not np.isfinite(tr_sr) or tr_sr <= 0.0:
+            continue
+        tr_winlen = winlen_sec_to_samples(winlen_sec, tr_sr)
+        eff_sec = tr_winlen / tr_sr
+        trace_win_meta.append((
+            waves,
+            tr_winlen,
+            0.01 * eff_sec,
+            0.99 * eff_sec,
+            int(tr_winlen / 5),
+        ))
+
     kept = []
     for trig in triggers:
         n_gaps = 0
-        for waves in stream:
-            if waves.id in trig.get('trace_ids', []):
+        trace_ids = trig.get('trace_ids', [])
+        for waves, tr_winlen, winstart, winend, gap_thresh in trace_win_meta:
+            if waves.id in trace_ids:
                 pretrig = waves.slice(trig['time'] - winstart, trig['time']).data
                 window = waves.slice(
                     trig['time'] - winstart, trig['time'] + winend
                 ).data
-                if (len(np.where(pretrig == 0)[0]) >= 1) or (
-                    (len(window) > winlen / 5)
-                    and (np.sort(np.abs(window))[int(winlen / 5)] == 0)
+                if np.any(pretrig == 0) or (
+                    (len(window) > tr_winlen / 5)
+                    and (int(np.count_nonzero(window == 0)) > gap_thresh)
                 ):
                     n_gaps += 1
         if n_gaps < nstac:
@@ -189,13 +213,14 @@ def _calculate_fi_redpy(window, winlen, samprate, filomin, filomax, fiupmin, fiu
 
 
 def _evaluate_trigger_qc(trig_time, stream, params):
-    ''' Exact port of ``redpy.update.clean_junk()`` (lines 21-87) for one trigger. '''
-    winlen = int(params.get('winlen', 1024))
-    samprate = float(stream[0].stats.sampling_rate)
-    ptrig = 1.5 * winlen / samprate
-    atrig = 3.0 * winlen / samprate
-    wshape = int((ptrig + atrig) * samprate) + 1
-    start_sample = int(1.5 * winlen)
+    ''' Exact port of ``redpy.update.clean_junk()`` (lines 21-87) for one trigger.
+
+    Slices each trace individually using its own native ``sampling_rate`` (zero
+    full-stream copy, exact support for mixed-rate displays and station outages).
+    '''
+    raw_w = params.get('winlen_sec')
+    winlen_sec = DEFAULT_WINLEN_SEC if raw_w is None else float(raw_w)
+    n_ch = len(stream)
 
     kurtwin = float(params.get('kurtwin', 5.0))
     kurtmax = float(params.get('kurtmax', 80.0))
@@ -203,7 +228,7 @@ def _evaluate_trigger_qc(trig_time, stream, params):
     oratiomax = float(params.get('oratiomax', 0.20))
     telefi = float(params.get('telefi', -1.5))
     teleok = int(params.get('teleok', 2))
-    ncor = int(params.get('ncor', min(int(params.get('nstac', 3)), len(stream))))
+    ncor = int(params.get('ncor', min(int(params.get('nstac', 3)), n_ch)))
     filomin = float(params.get('filomin', 1.0))
     filomax = float(params.get('filomax', 2.5))
     fiupmin = float(params.get('fiupmin', 5.0))
@@ -216,22 +241,35 @@ def _evaluate_trigger_qc(trig_time, stream, params):
     k_freq_vals = []
     o_ratio_vals = []
 
-    waves = stream.slice(
-        trig_time - ptrig,
-        trig_time + atrig + 2.0 / samprate,
-    ).copy()
-    waves.trim(
-        trig_time - ptrig,
-        trig_time + atrig + 2.0 / samprate,
-        pad=True,
-        fill_value=0.0,
-    )
+    for tr in stream:
+        tr_sr = float(tr.stats.sampling_rate)
+        if not np.isfinite(tr_sr) or tr_sr <= 0.0:
+            fi_vals.append(float('nan'))
+            k_data_vals.append(float('nan'))
+            k_freq_vals.append(float('nan'))
+            o_ratio_vals.append(float('nan'))
+            continue
 
-    win_start = int(start_sample - winlen / 10)
-    win_end = win_start + winlen
+        tr_winlen = winlen_sec_to_samples(winlen_sec, tr_sr)
+        ptrig = 1.5 * tr_winlen / tr_sr
+        atrig = 3.0 * tr_winlen / tr_sr
+        wshape = int((ptrig + atrig) * tr_sr) + 1
+        start_sample = int(1.5 * tr_winlen)
+        t_lo = trig_time - ptrig
+        t_hi = trig_time + atrig + 2.0 / tr_sr
 
-    for tr in waves:
-        data = tr.data[:wshape].copy()
+        sub = tr.slice(t_lo, t_hi)
+        if sub.stats.npts == 0:
+            # Station outage / non-overlapping trace: skip FFT while preserving n_ch
+            fi_vals.append(float('nan'))
+            k_data_vals.append(float('nan'))
+            k_freq_vals.append(float('nan'))
+            o_ratio_vals.append(float('nan'))
+            continue
+
+        sub = sub.copy()
+        sub.trim(t_lo, t_hi, pad=True, fill_value=0.0)
+        data = sub.data[:wshape].copy()
         if len(data) < wshape:
             data = np.pad(data, (0, wshape - len(data)))
         nonzero = data != 0
@@ -239,6 +277,8 @@ def _evaluate_trigger_qc(trig_time, stream, params):
             data[nonzero] -= np.mean(data[nonzero])
 
         # Correlation window for FI and spectral kurtosis
+        win_start = int(start_sample - tr_winlen / 10)
+        win_end = win_start + tr_winlen
         prepad = max(0, -win_start)
         s0 = max(0, win_start)
         s1 = min(len(data), win_end)
@@ -250,13 +290,13 @@ def _evaluate_trigger_qc(trig_time, stream, params):
             cwin = np.concatenate((cwin, np.zeros(postpad)))
 
         fi_val, fftwin = _calculate_fi_redpy(
-            cwin, winlen, samprate, filomin, filomax, fiupmin, fiupmax
+            cwin, tr_winlen, tr_sr, filomin, filomax, fiupmin, fiupmax
         )
         fi_vals.append(fi_val)
         if np.isfinite(fi_val) and fi_val < telefi:
             n_tele += 1
 
-        data_cut = tr.slice(
+        data_cut = sub.slice(
             trig_time - kurtwin / 2.0,
             trig_time + kurtwin / 2.0,
         ).data
@@ -281,8 +321,8 @@ def _evaluate_trigger_qc(trig_time, stream, params):
         k_freq_vals.append(k_freq)
         o_ratio_vals.append(o_ratio)
 
-    is_junk = n_junk >= max(1, min(ncor, len(waves)))
-    is_tele = n_tele >= max(1, min(teleok, len(waves)))
+    is_junk = n_junk >= max(1, min(ncor, n_ch))
+    is_tele = n_tele >= max(1, min(teleok, n_ch))
     if is_junk and is_tele:
         status = 'both'
     elif is_junk:
@@ -342,18 +382,27 @@ def compute_network_triggers_and_qc(stream, params):
         'per_channel_rejected_long': {},
         'network_triggers': [],
         'warnings': [],
+        'effective_samprate': float('nan'),
+        'effective_winlen': 0,
+        'effective_winlen_sec': float('nan'),
     }
     if stream is None or len(stream) == 0:
         return result
 
+    raw_sr = params.get('samprate')
+    req_sr = 0.0 if raw_sr is None else float(raw_sr)
     work = _unmask_and_prepare_stream(
         stream,
         apply_redpy_bandpass=bool(params.get('apply_redpy_bandpass', False)),
         fmin=float(params.get('fmin', 1.0)),
         fmax=float(params.get('fmax', 10.0)),
-        samprate=float(params.get('samprate', 100.0)),
+        samprate=req_sr,
     )
     if len(work) == 0:
+        return result
+
+    ref_sr = detect_stream_samprate(work, log=logger)
+    if ref_sr is None:
         return result
 
     # Warn if identical stacked traces exist (ArrayStackingNode replicate mode)
@@ -374,7 +423,14 @@ def compute_network_triggers_and_qc(stream, params):
     trigon = float(params.get('trigon', 3.0))
     trigoff = float(params.get('trigoff', 2.0))
     nstac = max(1, min(int(params.get('nstac', 3)), len(work)))
-    winlen = int(params.get('winlen', 1024))
+    raw_w = params.get('winlen_sec')
+    winlen_sec = DEFAULT_WINLEN_SEC if raw_w is None else float(raw_w)
+    ref_winlen = winlen_sec_to_samples(winlen_sec, ref_sr)
+    eff_winlen_sec = float(ref_winlen) / ref_sr
+    result['effective_samprate'] = ref_sr
+    result['effective_winlen'] = ref_winlen
+    result['effective_winlen_sec'] = eff_winlen_sec
+
     enforce_edge = bool(params.get('enforce_edge_margin', False))
     eval_qc = bool(params.get('show_qc_classification', True))
     dur_params = normalize_duration_params(params)
@@ -438,11 +494,10 @@ def compute_network_triggers_and_qc(stream, params):
         logger.warning("RedpyTriggerView: coincidence_trigger failed: %s", exc)
         triggers = []
 
-    samprate = float(work[0].stats.sampling_rate)
-    triggers = _gap_check_triggers(triggers, work, winlen, samprate, nstac)
+    triggers = _gap_check_triggers(triggers, work, winlen_sec, nstac)
 
     if enforce_edge and len(work) > 0:
-        atrig = 3.0 * winlen / samprate
+        atrig = 3.0 * eff_winlen_sec
         t_start = min(tr.stats.starttime for tr in work)
         t_end = max(tr.stats.endtime for tr in work)
         triggers = [
@@ -450,18 +505,10 @@ def compute_network_triggers_and_qc(stream, params):
             if (t_start + atrig <= t['time'] < t_end - atrig)
         ]
 
-    mintrig = 0.75 * winlen / samprate
+    mintrig = 0.75 * eff_winlen_sec
     triggers = _remove_duplicate_triggers(triggers, mintrig)
 
     # 3. Layer 2 physical envelope-duration filter + optional REDPy Junk / Teleseism QC
-    # Align all traces to common padded span for REDPy QC window extraction
-    if eval_qc and triggers:
-        t0 = min(tr.stats.starttime for tr in work)
-        t1 = max(tr.stats.endtime for tr in work)
-        qc_stream = work.copy().trim(t0, t1, pad=True, fill_value=0.0)
-    else:
-        qc_stream = None
-
     for trig in triggers:
         entry = {
             'time': trig['time'],
@@ -474,8 +521,8 @@ def compute_network_triggers_and_qc(stream, params):
             'max_k_data': float('nan'),
             'max_k_freq': float('nan'),
             'max_o_ratio': float('nan'),
-            'win_start': float(trig['time'].timestamp) - 0.1 * winlen / samprate,
-            'win_end': float(trig['time'].timestamp) + 0.9 * winlen / samprate,
+            'win_start': float(trig['time'].timestamp) - 0.1 * eff_winlen_sec,
+            'win_end': float(trig['time'].timestamp) + 0.9 * eff_winlen_sec,
         }
         # Layer 2 runs independently of show_qc_classification whenever bounds > 0
         if eval_env:
@@ -490,8 +537,8 @@ def compute_network_triggers_and_qc(stream, params):
             if env_info['status'] in ('short_env', 'long_env'):
                 entry['status'] = env_info['status']
 
-        if entry['status'] == 'accept' and eval_qc and qc_stream is not None:
-            qc_info = _evaluate_trigger_qc(trig['time'], qc_stream, params)
+        if entry['status'] == 'accept' and eval_qc:
+            qc_info = _evaluate_trigger_qc(trig['time'], work, params)
             entry.update(qc_info)
         result['network_triggers'].append(entry)
 
@@ -575,6 +622,8 @@ if psysmon.wx_available:
             # and display as Ctrl+R / Alt+R in TraceDisplay menus.
             self.accelerator_string = 'CTRL+R'
             self.pref_accelerator_string = 'ALT+R'
+            self._last_preset_dir = ''
+            self._last_preset_file = 'redpy_trigger_preset.json'
 
             self._create_preferences()
 
@@ -633,12 +682,18 @@ if psysmon.wx_available:
                 limit=(1, 100),
                 tool_tip='Minimum number of coinciding channels required for a network trigger.',
             ))
-            trig_group.add_item(preferences_manager.IntegerSpinPrefItem(
-                name='winlen',
-                label='corr window (winlen) [smp]',
-                value=1024,
-                limit=(64, 65536),
-                tool_tip='REDPy correlation window length in samples (defines mintrig and window preview).',
+            trig_group.add_item(preferences_manager.FloatSpinPrefItem(
+                name='winlen_sec',
+                label='corr window [s]',
+                value=DEFAULT_WINLEN_SEC,
+                limit=(0.2, 600.0),
+                increment=0.5,
+                digits=2,
+                tool_tip=(
+                    'REDPy repeating-family cross-correlation window [trig - 0.1*W, trig + 0.9*W]\n'
+                    'in seconds. Converted dynamically from actual data sampling rate to an even\n'
+                    'fast-FFT sample count (also defines mintrig = 0.75*W and QC/FI window).'
+                ),
             ))
             trig_group.add_item(preferences_manager.FloatSpinPrefItem(
                 name='min_trigger_length',
@@ -687,12 +742,15 @@ if psysmon.wx_available:
             ))
             filt_group.add_item(preferences_manager.FloatSpinPrefItem(
                 name='samprate',
-                label='samprate [Hz]',
-                value=100.0,
-                limit=(1.0, 2000.0),
+                label='samprate [Hz] (0=native)',
+                value=0.0,
+                limit=(0.0, 2000.0),
                 increment=10.0,
                 digits=1,
-                tool_tip='Target REDPy sampling rate (Hz) when applying REDPy bandpass/resample.',
+                tool_tip=(
+                    'Target REDPy sampling rate [Hz] when applying REDPy bandpass/resample.\n'
+                    '0.0 = keep native data sampling rate (bandpass without resampling).'
+                ),
             ))
             filt_group.add_item(preferences_manager.FloatSpinPrefItem(
                 name='fmin',
@@ -892,9 +950,9 @@ if psysmon.wx_available:
             ))
             disp_group.add_item(preferences_manager.CheckBoxPrefItem(
                 name='show_corr_window',
-                label='shade winlen corr window',
+                label='shade corr window',
                 value=True,
-                tool_tip='Shade [trig - 0.1*winlen/fs, trig + 0.9*winlen/fs] on accepted triggers.',
+                tool_tip='Shade repeating-family correlation window [trig - 0.1*W, trig + 0.9*W] on accepted triggers.',
             ))
             disp_group.add_item(preferences_manager.CheckBoxPrefItem(
                 name='show_qc_labels',
@@ -917,11 +975,24 @@ if psysmon.wx_available:
                 tool_tip='Recompute STA/LTA, network coincidence, and QC on the current stream.',
             ))
             disp_group.add_item(preferences_manager.ActionItem(
+                name='load_preset',
+                label='Load Trigger Preset (.json)',
+                mode='button',
+                action=self.on_load_preset,
+                tool_tip=(
+                    'Import REDPy trigger, winlen_sec, duration, QC, and optional Filter Preview\n'
+                    'settings from a .json preset file and immediately update all fields.'
+                ),
+            ))
+            disp_group.add_item(preferences_manager.ActionItem(
                 name='save_preset',
                 label='Save Trigger Preset (.json)',
                 mode='button',
                 action=self.on_save_preset,
-                tool_tip='Export optimized trigger/filter/QC settings to JSON for RedpyDetectorNode.',
+                tool_tip=(
+                    'Export optimized trigger, winlen_sec, duration, and QC settings to JSON\n'
+                    'for RedpyDetectorNode (includes samprate/fmin/fmax only when Filter Preview is checked).'
+                ),
             ))
 
         def _collect_params(self):
@@ -936,34 +1007,300 @@ if psysmon.wx_available:
             ]
             return {k: self.pref_manager.get_value(k) for k in keys}
 
+        def _prepare_preset_params(self):
+            ''' Build preset dict for JSON export, omitting inactive Filter Preview keys. '''
+            params = self._collect_params()
+            if not params.get('apply_redpy_bandpass', False):
+                for key in ('samprate', 'fmin', 'fmax'):
+                    params.pop(key, None)
+            return params
+
+        def _get_preset_dialog_defaults(self):
+            ''' Resolve valid default directory and filename for Load/Save preset dialogs. '''
+            default_dir = self._last_preset_dir or ''
+            if not default_dir and self.parent is not None and getattr(self.parent, 'project', None) is not None:
+                default_dir = getattr(self.parent.project, 'projectDir', '') or ''
+            if default_dir and not os.path.isdir(default_dir):
+                default_dir = ''
+            default_file = self._last_preset_file or 'redpy_trigger_preset.json'
+            return default_dir, default_file
+
+        def _flush_pending_gui_edits(self):
+            ''' Commit any uncommitted typed edits in FloatSpin / SpinCtrl widgets. '''
+            for page in self.pref_manager.pages:
+                for group in page.groups:
+                    for item in group.items:
+                        if isinstance(item, preferences_manager.ActionItem):
+                            continue
+                        for field in list(getattr(item, 'gui_element', [])):
+                            try:
+                                if not field:
+                                    continue
+                                ctrl = getattr(field, 'controlElement', None)
+                                if ctrl is None:
+                                    continue
+                                if hasattr(ctrl, 'SyncSpinToText'):
+                                    txt = getattr(ctrl, '_textctrl', None)
+                                    if txt is not None and hasattr(txt, 'IsModified') and txt.IsModified():
+                                        try:
+                                            ctrl.SyncSpinToText(False, force_valid=True)
+                                        except TypeError:
+                                            ctrl.SyncSpinToText(False)
+                                        if hasattr(field, 'setPrefValue'):
+                                            field.setPrefValue()
+                                elif isinstance(ctrl, wx.SpinCtrl) and hasattr(field, 'setPrefValue'):
+                                    field.setPrefValue()
+                            except RuntimeError:
+                                continue
+
+        def _coerce_pref_value(self, item, raw_val):
+            ''' Validate and coerce an imported JSON value to match a PreferenceItem. '''
+            mode = getattr(item, 'mode', '')
+            limit = getattr(item, 'limit', None)
+
+            if mode == 'float_spin':
+                if isinstance(raw_val, bool):
+                    self.logger.warning(
+                        "RedpyTriggerView: Ignoring boolean value %r for float parameter '%s'.",
+                        raw_val, item.name,
+                    )
+                    return False, None
+                try:
+                    val = float(raw_val)
+                except (TypeError, ValueError):
+                    self.logger.warning(
+                        "RedpyTriggerView: Ignoring non-numeric value %r for '%s'.",
+                        raw_val, item.name,
+                    )
+                    return False, None
+                if not np.isfinite(val):
+                    self.logger.warning(
+                        "RedpyTriggerView: Ignoring non-finite value %r for '%s'.",
+                        raw_val, item.name,
+                    )
+                    return False, None
+                if isinstance(limit, (tuple, list)) and len(limit) == 2:
+                    lo, hi = limit
+                    clamped = val
+                    if lo is not None and clamped < float(lo):
+                        clamped = float(lo)
+                    if hi is not None and clamped > float(hi):
+                        clamped = float(hi)
+                    if clamped != val:
+                        self.logger.warning(
+                            "RedpyTriggerView: Clamped '%s' from %g to %g (limit=%s).",
+                            item.name, val, clamped, limit,
+                        )
+                        val = clamped
+                return True, val
+
+            if mode == 'integer_spin':
+                if isinstance(raw_val, bool):
+                    self.logger.warning(
+                        "RedpyTriggerView: Ignoring boolean value %r for integer parameter '%s'.",
+                        raw_val, item.name,
+                    )
+                    return False, None
+                try:
+                    fval = float(raw_val)
+                except (TypeError, ValueError):
+                    self.logger.warning(
+                        "RedpyTriggerView: Ignoring non-numeric value %r for '%s'.",
+                        raw_val, item.name,
+                    )
+                    return False, None
+                if not np.isfinite(fval):
+                    return False, None
+                val = int(round(fval))
+                if isinstance(limit, (tuple, list)) and len(limit) == 2:
+                    lo, hi = limit
+                    clamped = val
+                    if lo is not None and clamped < int(lo):
+                        clamped = int(lo)
+                    if hi is not None and clamped > int(hi):
+                        clamped = int(hi)
+                    if clamped != val:
+                        self.logger.warning(
+                            "RedpyTriggerView: Clamped '%s' from %d to %d (limit=%s).",
+                            item.name, val, clamped, limit,
+                        )
+                        val = clamped
+                return True, val
+
+            if mode == 'checkbox':
+                if isinstance(raw_val, bool):
+                    return True, raw_val
+                if isinstance(raw_val, (int, float)):
+                    return True, bool(raw_val)
+                if isinstance(raw_val, str):
+                    low = raw_val.strip().lower()
+                    if low in ('true', '1', 'yes', 'on'):
+                        return True, True
+                    if low in ('false', '0', 'no', 'off'):
+                        return True, False
+                self.logger.warning(
+                    "RedpyTriggerView: Ignoring invalid boolean value %r for '%s'.",
+                    raw_val, item.name,
+                )
+                return False, None
+
+            if mode == 'single_choice':
+                val = str(raw_val)
+                if limit is not None and val not in limit:
+                    self.logger.warning(
+                        "RedpyTriggerView: Ignoring unsupported choice %r for '%s' (allowed=%s).",
+                        val, item.name, limit,
+                    )
+                    return False, None
+                return True, val
+
+            return True, raw_val
+
+        def _safe_set_pref_value(self, key, val):
+            ''' Prune any stale wx widget references and update preference + live GUI. '''
+            for cur_item in self.pref_manager.get_item(key):
+                if getattr(cur_item, 'gui_element', None):
+                    cur_item.gui_element = [e for e in cur_item.gui_element if e]
+            self.pref_manager.set_value(key, val)
+
+        def apply_preset_dict(self, preset_vals):
+            ''' Apply a dictionary of REDPy trigger preset parameters to preferences & GUI.
+
+            Updates only recognized ``TRIGGER_PRESET_KEYS`` present in ``preset_vals``
+            (leaving omitted keys and display-only toggles untouched) and automatically
+            syncs ``apply_redpy_bandpass`` based on whether ``fmin``/``fmax``/``samprate``
+            are included in the preset.
+            '''
+            if not isinstance(preset_vals, dict):
+                raise ValueError("Trigger preset must be a JSON object (dict).")
+
+            applied = []
+            for key in TRIGGER_PRESET_KEYS:
+                if key not in preset_vals:
+                    continue
+                items = self.pref_manager.get_item(key)
+                if not items:
+                    continue
+                ok, coerced = self._coerce_pref_value(items[0], preset_vals[key])
+                if not ok:
+                    continue
+                self._safe_set_pref_value(key, coerced)
+                applied.append(key)
+
+            if applied:
+                has_filter_keys = any(k in applied for k in ('fmin', 'fmax', 'samprate'))
+                self._safe_set_pref_value('apply_redpy_bandpass', has_filter_keys)
+
+            return applied
+
+        def load_preset_file(self, filepath):
+            ''' Load a REDPy trigger preset JSON file into preferences, update GUI, and redraw. '''
+            loaded = load_trigger_preset(filepath)
+            if not loaded:
+                raise ValueError(
+                    f"No recognized REDPy trigger preset keys found in {filepath}."
+                )
+            applied = self.apply_preset_dict(loaded)
+            if not applied:
+                raise ValueError(
+                    f"No valid REDPy trigger preset values could be applied from {filepath}."
+                )
+
+            abs_path = os.path.abspath(filepath)
+            self._last_preset_dir = os.path.dirname(abs_path)
+            self._last_preset_file = os.path.basename(abs_path)
+            filter_on = bool(self.pref_manager.get_value('apply_redpy_bandpass'))
+            self.logger.info(
+                "Loaded %d REDPy trigger preset parameters from %s (Filter Preview: %s)",
+                len(applied),
+                abs_path,
+                'ON' if filter_on else 'OFF',
+            )
+            if self.active and self.parent is not None:
+                self.on_recompute_redraw()
+            return applied
+
+        def _log_analysis_summary(self, analysis):
+            eff_sr = analysis.get('effective_samprate', float('nan'))
+            eff_w = analysis.get('effective_winlen', 0)
+            eff_s = analysis.get('effective_winlen_sec', float('nan'))
+            if eff_w > 0 and np.isfinite(eff_sr) and np.isfinite(eff_s):
+                self.logger.info(
+                    "RedpyTriggerView: %d triggers | fs=%.2f Hz, winlen=%d smp (%.2f s)",
+                    len(analysis.get('network_triggers', [])),
+                    eff_sr,
+                    eff_w,
+                    eff_s,
+                )
+
         def on_recompute_redraw(self, event=None):
             ''' Recompute & redraw REDPy STA/LTA views without re-reading disk. '''
+            self._flush_pending_gui_edits()
             if self.parent is not None:
                 self.plot(self.parent.displayManager, self.parent.dataManager)
 
+        def on_load_preset(self, event=None):
+            ''' Import REDPy trigger/filter/QC preferences from a JSON preset file. '''
+            default_dir, default_file = self._get_preset_dialog_defaults()
+            dlg = wx.FileDialog(
+                parent=self.parent,
+                message='Load REDPy Trigger Preset (.json)',
+                defaultDir=default_dir,
+                defaultFile=default_file,
+                wildcard='JSON preset files (*.json)|*.json|All files (*.*)|*.*',
+                style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+            )
+            path = None
+            try:
+                if dlg.ShowModal() == wx.ID_OK:
+                    path = dlg.GetPath()
+            finally:
+                dlg.Destroy()
+
+            if path:
+                try:
+                    self.load_preset_file(path)
+                except Exception as exc:
+                    self.logger.warning(
+                        "Failed loading REDPy trigger preset from %s: %s", path, exc
+                    )
+                    wx.MessageBox(
+                        f"Could not load REDPy trigger preset:\n{exc}",
+                        caption='REDPy Trigger Preset Import',
+                        style=wx.OK | wx.ICON_WARNING,
+                        parent=self.parent,
+                    )
+
         def on_save_preset(self, event=None):
             ''' Save current REDPy trigger/filter/QC preferences as a JSON preset. '''
-            default_dir = ''
-            if self.parent is not None and getattr(self.parent, 'project', None) is not None:
-                default_dir = getattr(self.parent.project, 'projectDir', '') or ''
+            self._flush_pending_gui_edits()
+            default_dir, default_file = self._get_preset_dialog_defaults()
             dlg = wx.FileDialog(
                 parent=self.parent,
                 message='Save REDPy Trigger Preset (.json)',
                 defaultDir=default_dir,
-                defaultFile='redpy_trigger_preset.json',
+                defaultFile=default_file,
                 wildcard='JSON preset files (*.json)|*.json|All files (*.*)|*.*',
                 style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
             )
-            if dlg.ShowModal() == wx.ID_OK:
-                path = dlg.GetPath()
+            path = None
+            try:
+                if dlg.ShowModal() == wx.ID_OK:
+                    path = dlg.GetPath()
+            finally:
+                dlg.Destroy()
+
+            if path:
                 if not path.lower().endswith('.json'):
                     path += '.json'
                 try:
-                    save_trigger_preset(path, self._collect_params())
-                    self.logger.info("Saved REDPy trigger preset to %s", path)
+                    save_trigger_preset(path, self._prepare_preset_params())
+                    abs_path = os.path.abspath(path)
+                    self._last_preset_dir = os.path.dirname(abs_path)
+                    self._last_preset_file = os.path.basename(abs_path)
+                    self.logger.info("Saved REDPy trigger preset to %s", abs_path)
                 except Exception as exc:
                     self.logger.exception("Failed saving REDPy trigger preset: %s", exc)
-            dlg.Destroy()
 
         def plot(self, displayManager, dataManager):
             ''' Plot all visible stations with a single shared network trigger pass. '''
@@ -984,11 +1321,13 @@ if psysmon.wx_available:
             ''' Plot specific channels using shared network trigger computation. '''
             params = self._collect_params()
             analysis = compute_network_triggers_and_qc(dataManager.procStream, params)
+            self._log_analysis_summary(analysis)
             self._render_channels(displayManager, channels, analysis, params)
 
         def _plot_stations_internal(self, displayManager, dataManager, stations):
             params = self._collect_params()
             analysis = compute_network_triggers_and_qc(dataManager.procStream, params)
+            self._log_analysis_summary(analysis)
             all_channels = []
             for cur_station in stations:
                 all_channels.extend(cur_station.channels)
