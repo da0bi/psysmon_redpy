@@ -1139,8 +1139,11 @@ def publish_redpy_results(
             mean_fi=fam_fi,
         )
 
-        # Sort members chronologically for clean CSV output
-        member_order = sorted(members, key=lambda idx: aligned_times[int(idx)].timestamp)
+        # Sort members chronologically (tie-broken by rtable_id) for clean deterministic CSV output
+        member_order = sorted(
+            members,
+            key=lambda idx: (aligned_times[int(idx)].timestamp, int(r_ids[int(idx)])),
+        )
         for m_idx in member_order:
             m_idx = int(m_idx)
             rid = int(r_ids[m_idx])
@@ -1185,6 +1188,10 @@ def export_to_psysmon_event_catalog(
     Safety & Seamlessness Guarantees:
       - Never creates custom SQL tables or mutates ``.ppr`` schema versions.
       - Uses ``Catalog.write_to_database(..., bulk_insert=True)`` for speed.
+      - Inserts events grouped by family (``fam 0 .. fam N-1``) in contiguous
+        ``db_id`` blocks, sorted strictly chronologically within each family
+        (tie-broken by ``rtable_id``), followed optionally by orphans sorted
+        chronologically (tie-broken by ``otable_id``).
       - Sets ``end_time = start_time + max(1.01, winlen / samprate)`` so events
         always pass ``EventLooper``'s hardcoded ``min_event_length=1`` s filter.
       - Zero-pads family tags (``fam_00001``) to prevent SQL ``LIKE '%tag%'``
@@ -1297,8 +1304,12 @@ def export_to_psysmon_event_catalog(
             n_mem = len(members)
             core_idx = int(detector.get('ftable', 'core', fnum))
             fam_tag = f'fam_{fnum:05d}'
+            member_order = sorted(
+                members,
+                key=lambda idx: (aligned_times[int(idx)].timestamp, int(r_ids[int(idx)])),
+            )
 
-            for m_idx in members:
+            for m_idx in member_order:
                 m_idx = int(m_idx)
                 rid = int(r_ids[m_idx])
                 pub_id = f'redpy:{groupname}:fam{fnum}:id{rid}'
@@ -1333,7 +1344,11 @@ def export_to_psysmon_event_catalog(
         with np.errstate(invalid='ignore'):
             o_fi_mean = np.nanmean(o_fi_arr, axis=1)
 
-        for idx in range(len(o_ids)):
+        orphan_order = sorted(
+            range(len(o_ids)),
+            key=lambda i: (float(o_times_mpl[i]), int(o_ids[i])),
+        )
+        for idx in orphan_order:
             oid = int(o_ids[idx])
             pub_id = f'redpy:{groupname}:orphan:id{oid}'
             if pub_id in existing_public_ids:

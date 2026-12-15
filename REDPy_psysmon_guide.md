@@ -619,7 +619,7 @@ serr = 5.0
 When `export_psysmon_event_catalog = True` is enabled on `RedpyDetectorNode`, `RedpyOutputNode`, or `RedpyCatalogManageNode`:
 
 1. Open **`TraceDisplay`** and enable pSysmon's built-in **`show events`** plugin.
-2. Select the dedicated catalog **`redpy_<groupname>`** — every detected repeater and family core appears directly over your waveforms with its family ID, member count, role, and FI in the event description, while keeping your original manual/STA-LTA catalogs completely untouched.
+2. Select the dedicated catalog **`redpy_<groupname>`** — every detected repeater and family core appears directly over your waveforms with its family ID, member count, role, and FI in the event description, while keeping your original manual/STA-LTA catalogs completely untouched. Exported events are grouped by family (`fam 0`, `fam 1`, ...) in contiguous `db_id` blocks and sorted **strictly chronologically within each family** (followed optionally by orphans in chronological order); use `replace_catalog` on refresh so `db_id`s stay synchronized after family merges or pruning.
 3. For targeted downstream processing (e.g., picking, relocation, or waveform stacking on a single repeating family), configure an **`EventLooper`** using catalog `redpy_<groupname>` and filter by **`event_tag = fam_00001`** (exact 5-digit family match) or **`event_tag = core`** (only family core templates).
 
 ---

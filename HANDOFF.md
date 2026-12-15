@@ -85,7 +85,7 @@ flowchart TD
 3. **`cecSubProcess.py` `sys.path` Isolation**: All modules are prefixed (`redpy_*` / `plugins_redpy_*`) with qualified imports so `psysmon_seismic` and `psysmon_redpy` never collide.
 4. **Zero-Wrap-Around Sub-Sample & Synchronous 3C Alignment**: Splits lags into exact integer time-domain buffer slices plus tiny `|frac| <= 0.5` Fourier phase shifts; groups 3C sensors by `(net, sta, loc)` so `Z` lags shift `E/N/Z` synchronously; supports optional `align_fmin`/`align_fmax` filtering strictly on a temporary lag-estimation copy so raw broadband 3C exports remain unfiltered; tracks `sr_by_ch` independently for heterogeneous multi-rate networks.
 5. **Independent Stack & Aligned Event `obspy.Stream` Exporters**: Decouples pre-stack normalization (`window_amp` default), post-stack unit-peak rescaling (`False`), and aligned-event stream normalization (`False` — keeps true relative amplitudes); writes lossless `FLOAT64` MiniSEED (+ `_meta.csv`) and optional ObsPy `PICKLE` (preserving `tr.stats.redpy`) with both `true_utc` and `common_reference` timestamp modes.
-6. **Non-Invasive Dedicated SQL `EventCatalog`**: Reuses pSysmon's existing `event_catalog`/`event` tables with `bulk_insert=True`, `author_uri='redpy'` overwrite guard, `duration >= 1.01 s`, zero-padded `fam_00001` tags, and rich `description`.
+6. **Non-Invasive Dedicated SQL `EventCatalog`**: Reuses pSysmon's existing `event_catalog`/`event` tables with `bulk_insert=True`, `author_uri='redpy'` overwrite guard, `duration >= 1.01 s`, zero-padded `fam_00001` tags, rich `description`, and Option B deterministic ordering (contiguous `fam 0 .. fam N-1` `db_id` blocks sorted strictly chronologically within each family, followed by optional orphans in chronological order).
 7. **Two-Layer Event Duration Filtering & Pure `redpy_settings.cfg` Isolation (v0.2.1)**: Shared pure-NumPy/ObsPy engine (`redpy_duration.py`) implements Layer 1 single-station STA/LTA min/max length (exact `int(swin*fs)` parity, full-span masking, right-censoring protection) and Layer 2 physical moving-RMS envelope duration (isolated pre-event noise baseline, median DC removal + scale normalization, exact `last_above_idx` dip bridging, boundary look-back/look-ahead via `_build_window_stream()`, accumulating multi-`nsec` rejection stats), all defaulting to `0.0` (disabled / bit-for-bit upstream fast-path) and strictly excluded from `redpy_settings.cfg`.
 8. **Dynamic `winlen_sec` & Auto Native Sampling Rate (`samprate = 0.0`)**: Replaces hardcoded `100 Hz` / sample-based `winlen` with `winlen_sec` (`10.0 s` default) converted via even `scipy.fft.next_fast_len(..., real=True)` `>= 64` using actual stream rates (`detect_stream_samprate()`, SCNL-scoped, MiniSEED float-jitter snapped). Guards strict `< Nyquist`, auto-expands unused `fmin`/`fmax` for FI bands when `skip_redpy_filter=True`, protects upstream `_filter_merge()` from jitter-induced Fourier resampling and late lower-rate station crashes, caches `O(1)` looper timing params after Window 1, removes full-stream QC copying + `O(W log W)` gap sorting in `TraceDisplay`, and supports explicit JSON trigger preset import (`Load Trigger Preset (.json)`) with `Filter Preview` auto-sync.
 
@@ -93,14 +93,14 @@ flowchart TD
 
 ## 4. Verification & Test Suite
 
-All 10 modules and all integration seams are verified by an automated **25-test** headless suite in [`psysmon_redpy/tests/test_integration.py`](file:///home/db/Software/psysmon/psysmon_redpy/tests/test_integration.py).
+All 10 modules and all integration seams are verified by an automated **26-test** headless suite in [`psysmon_redpy/tests/test_integration.py`](file:///home/db/Software/psysmon/psysmon_redpy/tests/test_integration.py).
 
 ### How to Run Tests
 ```bash
 PYTHONPATH=/home/db/Software/psysmon:/home/db/Software/REDPy /home/db/Software/psysmon/.venv/bin/python -m unittest -v psysmon_redpy.tests.test_integration
 ```
 
-### Test Coverage Overview (25 Tests)
+### Test Coverage Overview (26 Tests)
 - `test_01`–`test_15`: Core discovery & `sys.path` isolation, virtual array centroids, 5-level config precedence, trigger plugin exact parity & `MaskedArray`, `backfill` + checkpoints, `skip_redpy_filter` + missing station, `Detector.expand()` `deepcopy`, chunked guard & dual-looper buffers, `EventLooper` `catfill`, `resume_existing` + `ptime` warning, `RedpyOutputNode` reports/PDFs/junk, `RedpyCatalogManageNode` NumPy 2.4 + compare, SQL `EventCatalog` bulk export + overwrite guard, `pickle` + `CollectionFileEncoder`/`Decoder` round-trip (all 4 nodes), Matplotlib 3.10 `ViewNode` annotations.
 - `test_16_stack_math_subsample_alignment_and_dead_traces`: Sub-sample shift recovery (`+0.35` smp to `< 0.02` smp), `mean`/`median`/`pws`, `normalize_stack_output`, automatic `mean_cc_to_stack` & `snr_gain` QC metrics, dead/zero-trace exclusion.
 - `test_17_output_node_hdf5_family_stack_and_aligned_stream`: Option 1 HDF5 stack-only, aligned-stream-only, and combined exports with station filtering, `FLOAT64` `.mseed` + `.pkl` (`tr.stats.redpy`) + `_meta.csv`, `true_utc` vs `common_reference`, `per_station_files=True`, `aligned_stream_apply_norm`, headless PNG, zero leaked `plt` figures.
@@ -112,6 +112,7 @@ PYTHONPATH=/home/db/Software/psysmon:/home/db/Software/REDPy /home/db/Software/p
 - `test_23_envelope_duration_filter_and_preset_roundtrip`: Layer 2 physical envelope-duration math (`last_above_idx` exact duration across P–S dips, `+5000` DC offset, `1e9` pre-event glitch, zero-gap exclusion, wide `env_smooth_sec=4.0` baseline isolation, right-censoring + normalized NSLC), `TraceDisplay` independence from `show_qc_classification`, viewport-culled `RedpyTriggerViewNode` rendering (`MAX_SPANS_PER_CATEGORY=2000`, `D=...s`), 29-key JSON preset round-trip, pure `redpy_settings.cfg` check via `redpy.Config`, dynamic buffers, live boundary-crossing tremor backfill, `__deepcopy__`, `pickle`/`CollectionFileEncoder` round-trip, and upstream git-clean check.
 - `test_24_winlen_sec_fast_fft_and_auto_samprate`: `winlen_sec_to_samples()` across `50–500 Hz` (even fast FFT + prime guard `734 -> 750`), `detect_stream_samprate()` (jitter snap, `expected_scnls` SOH exclusion, `'' <-> 'XX'`, heterogeneous warning), multi-rate & outage-station `TraceDisplay` QC & `O(W)` gap-check parity, `RedpyTriggerView` preset filtering (`apply_redpy_bandpass`), `write_redpy_config()` strict Nyquist (`20 Hz`) & `skip_redpy_filter=True` FI passband auto-expansion & FI resolution warning, live `200 Hz` (jitter-snapped) & `250 Hz` (`640` smp) auto-`samprate=0.0` backfills, late lower-rate station guard, `O(1)` cached timing params, `resume_existing` `.cfg` buffers, and `pickle`/`CollectionFileEncoder` round-trip.
 - `test_25_tracedisplay_preset_import`: `save_trigger_preset()` float rounding polish (`0.49999999999999994 -> 0.5`), `RedpyTriggerView.load_preset_file()` / `apply_preset_dict()` with full filter presets (`apply_redpy_bandpass -> True`) and ProcessingStack presets (`apply_redpy_bandpass -> False`), partial JSON preservation of omitted keys & display toggles, type coercion & limit clamping (incl. bool rejection & float-to-int `nstac`), invalid/unrelated JSON rejection, session directory/filename memory, active-view redraw trigger, and `_flush_pending_gui_edits()` uncommitted `FloatSpin` sync.
+- `test_26_sql_event_catalog_intra_family_chronological_order`: Option B SQL `EventCatalog` & `ResultBag` ordering with 3 overlapping families, deliberately unsorted merged `get_members()` arrays, non-zero `windowStart` shifts, unsorted `otable` orphans, and identical-timestamp deterministic `rtable_id`/`otable_id` tie-breaking, verified via real SQLite `Catalog.load_events` (unfiltered & tag-filtered) and `publish_redpy_results`.
 
 ---
 
@@ -123,6 +124,6 @@ When starting a fresh conversation, provide this prompt to resume immediately wi
 Please read the project handoff document at:
 /home/db/Software/psysmon/psysmon_redpy/HANDOFF.md
 
-The REDPy and psysmon_redpy integration (v0.2.1) is complete, stable, and verified with 25 passing tests.
+The REDPy and psysmon_redpy integration (v0.2.1) is complete, stable, and verified with 26 passing tests.
 Please pick up from here and help me with: [DESCRIBE YOUR TASK HERE]
 ```

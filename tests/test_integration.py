@@ -3321,8 +3321,232 @@ class TestPsysmonRedpyIntegration(unittest.TestCase):
             finally:
                 swin_item.gui_element.remove(mock_field)
 
+    # ------------------------------------------------------------------
+    # Test 26: Option B SQL EventCatalog Intra-Family & Orphan Ordering
+    # ------------------------------------------------------------------
+    def test_26_sql_event_catalog_intra_family_chronological_order(self):
+        import matplotlib.dates as mdates
+        from sqlalchemy import Column, Integer, create_engine
+        from sqlalchemy.orm import declarative_base, sessionmaker
+
+        import psysmon.core.result as psy_result
+        import psysmon.packages.event as event_pkg
+        import psysmon.packages.event.core as event_core
+        from psysmon_redpy.redpy_utils import (
+            export_to_psysmon_event_catalog,
+            publish_redpy_results,
+        )
+
+        # Build an in-memory SQLite replica of pSysmon's REAL event tables
+        Base = declarative_base()
+
+        class GeomRecStreamStub(Base):
+            __tablename__ = 'geom_rec_stream'
+            id = Column(Integer, primary_key=True, autoincrement=True)
+
+        tables = event_pkg.databaseFactory(Base)
+        engine = create_engine('sqlite:///:memory:')
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine)
+
+        db_tables = {t.__tablename__: t for t in tables}
+        sql_project = SimpleNamespace(
+            dbTables=db_tables,
+            getDbSession=lambda: Session(),
+            activeUser=SimpleNamespace(agency_uri='test.agency', author_uri='tester'),
+        )
+
+        base_t = UTCDateTime('2025-11-01T00:00:00')
+        sr = 100.0
+        # 10 repeaters across 3 overlapping families with deliberately unsorted
+        # get_members() order, non-zero windowStart shifts, and an exact timestamp tie!
+        # rtable idx -> (raw_offset_s, window_start_smp, rtable_id)
+        # Aligned offset = raw_offset_s + window_start_smp / 100.0
+        r_specs = [
+            # Fam 0 (5 members): unsorted raw members [0, 1, 2, 3, 4]
+            (300.0, 0.0, 105),   # idx 0 -> aligned 300.0s
+            (60.0, 0.0, 109),    # idx 1 -> aligned 60.0s (ties with idx 4; rid 109 > 102)
+            (180.0, 0.0, 103),   # idx 2 -> aligned 180.0s
+            (29.0, 100.0, 101),  # idx 3 -> aligned 30.0s (earliest via windowStart)
+            (58.0, 200.0, 102),  # idx 4 -> aligned 60.0s (ties with idx 1; rid 102 < 109)
+            # Fam 1 (3 members, overlapping Fam 0 time span): unsorted [5, 6, 7]
+            (150.0, 0.0, 203),   # idx 5 -> aligned 150.0s
+            (15.0, 0.0, 201),    # idx 6 -> aligned 15.0s (earlier than any Fam 0 event!)
+            (210.0, 0.0, 202),   # idx 7 -> aligned 210.0s
+            # Fam 2 (2 members, overlapping Fam 0 & Fam 1): unsorted [8, 9]
+            (240.0, 0.0, 302),   # idx 8 -> aligned 240.0s
+            (45.0, 0.0, 301),    # idx 9 -> aligned 45.0s
+        ]
+        n_rep = len(r_specs)
+        rtimes_mpl = np.array([
+            mdates.date2num((base_t + off).datetime) for off, _, _ in r_specs
+        ])
+        win_starts = np.array([ws for _, ws, _ in r_specs], dtype=np.float64)
+        r_ids = np.array([rid for _, _, rid in r_specs], dtype=np.int64)
+        fi_arr = np.full((n_rep, 2), 0.42, dtype=np.float64)
+        amp_arr = np.full((n_rep, 2), 95.0, dtype=np.float64)
+
+        fam_members = [
+            np.array([0, 1, 2, 3, 4], dtype=np.int64),
+            np.array([5, 6, 7], dtype=np.int64),
+            np.array([8, 9], dtype=np.int64),
+        ]
+        fam_cores = [2, 6, 9]
+        fam_starts = [
+            mdates.date2num((base_t + 30.0).datetime),
+            mdates.date2num((base_t + 15.0).datetime),
+            mdates.date2num((base_t + 45.0).datetime),
+        ]
+
+        # 4 orphans in deliberately unsorted otable order with an exact timestamp tie
+        o_specs = [
+            (400.0, 504),  # idx 0 -> 400.0s
+            (120.0, 509),  # idx 1 -> 120.0s (ties with idx 3; oid 509 > 502)
+            (10.0, 501),   # idx 2 -> 10.0s (earlier than all families, must still trail!)
+            (120.0, 502),  # idx 3 -> 120.0s (ties with idx 1; oid 502 < 509)
+        ]
+        o_times_mpl = np.array([
+            mdates.date2num((base_t + off).datetime) for off, _ in o_specs
+        ])
+        o_ids = np.array([oid for _, oid in o_specs], dtype=np.int64)
+        o_fi_arr = np.full((len(o_specs), 2), -0.15, dtype=np.float64)
+
+        class _FakeTable:
+            def __init__(self, n):
+                self._n = n
+            def __len__(self):
+                return self._n
+
+        class _FakeDetector:
+            def __len__(self):
+                return len(fam_members)
+            def get(self, key, col=None, row=None):
+                if key == 'groupname':
+                    return 'ordgrp'
+                if key == 'title':
+                    return 'Order Test'
+                if key == 'samprate':
+                    return sr
+                if key == 'winlen':
+                    return 200
+                if key == 'printsta':
+                    return 0
+                if key == 'ptrig':
+                    return 3.0
+                if key == 'rtable':
+                    if col is None:
+                        return _FakeTable(n_rep)
+                    return {
+                        'startTimeMPL': rtimes_mpl,
+                        'windowStart': win_starts,
+                        'id': r_ids,
+                        'FI': fi_arr,
+                        'windowAmp': amp_arr,
+                    }[col]
+                if key == 'ftable':
+                    if col == 'core':
+                        return fam_cores[int(row)]
+                    if col == 'startTime':
+                        return fam_starts[int(row)]
+                    if col == 'longevity':
+                        return 0.01
+                if key == 'otable':
+                    if col is None:
+                        return _FakeTable(len(o_specs))
+                    return {
+                        'startTimeMPL': o_times_mpl,
+                        'id': o_ids,
+                        'FI': o_fi_arr,
+                    }[col]
+                raise KeyError((key, col, row))
+            def get_members(self, fnum):
+                return fam_members[int(fnum)]
+
+        fake_det = _FakeDetector()
+
+        # 1. Bulk export repeaters + orphans with Option B ordering
+        n_written = export_to_psysmon_event_catalog(
+            fake_det,
+            sql_project,
+            catalog_name='',
+            export_mode='replace_catalog',
+            include_orphans=True,
+        )
+        self.assertEqual(n_written, n_rep + len(o_specs))
+
+        # 2. Reload unfiltered via pSysmon Catalog.load_events
+        lib = event_core.Library('order_lib')
+        lib.load_catalog_from_db(sql_project, name='redpy_ordgrp')
+        cat = lib.catalogs['redpy_ordgrp']
+        cat.load_events(project=sql_project)
+        self.assertEqual(len(cat.events), 14)
+
+        # db_ids must be strictly ascending in returned order
+        db_ids = [ev.db_id for ev in cat.events]
+        self.assertEqual(db_ids, sorted(db_ids))
+        self.assertEqual(len(set(db_ids)), 14)
+
+        # Exact Option B block sequence:
+        #   fam 0 chronological (id 101 @ 30s, id 102 @ 60s, id 109 @ 60s, id 103 @ 180s, id 105 @ 300s)
+        #   fam 1 chronological (id 201 @ 15s, id 203 @ 150s, id 202 @ 210s)
+        #   fam 2 chronological (id 301 @ 45s, id 302 @ 240s)
+        #   orphans chronological (id 501 @ 10s, id 502 @ 120s, id 509 @ 120s, id 504 @ 400s)
+        expected_pub_ids = [
+            'redpy:ordgrp:fam0:id101',
+            'redpy:ordgrp:fam0:id102',
+            'redpy:ordgrp:fam0:id109',
+            'redpy:ordgrp:fam0:id103',
+            'redpy:ordgrp:fam0:id105',
+            'redpy:ordgrp:fam1:id201',
+            'redpy:ordgrp:fam1:id203',
+            'redpy:ordgrp:fam1:id202',
+            'redpy:ordgrp:fam2:id301',
+            'redpy:ordgrp:fam2:id302',
+            'redpy:ordgrp:orphan:id501',
+            'redpy:ordgrp:orphan:id502',
+            'redpy:ordgrp:orphan:id509',
+            'redpy:ordgrp:orphan:id504',
+        ]
+        self.assertEqual([ev.public_id for ev in cat.events], expected_pub_ids)
+
+        # Check contiguous blocks & non-decreasing timestamps within every block
+        for sl, tag in (
+            (slice(0, 5), 'fam_00000'),
+            (slice(5, 8), 'fam_00001'),
+            (slice(8, 10), 'fam_00002'),
+            (slice(10, 14), 'orphan'),
+        ):
+            block = cat.events[sl]
+            for ev in block:
+                self.assertIn(tag, ev.tags)
+            ts_block = [ev.start_time.timestamp for ev in block]
+            self.assertEqual(ts_block, sorted(ts_block))
+
+        # 3. Tag-filtered reload for fam_00000 preserves chronological order & contiguous db_ids
+        cat.clear_events()
+        cat.load_events(project=sql_project, event_tags=['fam_00000'])
+        self.assertEqual(
+            [ev.public_id for ev in cat.events],
+            expected_pub_ids[:5],
+        )
+        fam0_db_ids = [ev.db_id for ev in cat.events]
+        self.assertEqual(fam0_db_ids, list(range(fam0_db_ids[0], fam0_db_ids[0] + 5)))
+
+        # 4. Exact parity with ResultBag TableResult CSV export (publish_redpy_results)
+        bag = psy_result.ResultBag()
+        created = publish_redpy_results(fake_det, bag, origin_name='OrderTest')
+        rep_res = [r for r in created if r.name == 'redpy_repeaters'][0]
+        expected_csv_keys = [
+            'fam0_id101', 'fam0_id102', 'fam0_id109', 'fam0_id103', 'fam0_id105',
+            'fam1_id201', 'fam1_id203', 'fam1_id202',
+            'fam2_id301', 'fam2_id302',
+        ]
+        self.assertEqual([r.key for r in rep_res.rows], expected_csv_keys)
+        engine.dispose()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
 
 

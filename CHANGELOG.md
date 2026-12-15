@@ -39,9 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`TraceDisplay` Trigger Preset Import (`plugins_redpy_trigger.py`, `redpy_utils.py`)**:
   - Added **`Load Trigger Preset (.json)`** button (`apply_preset_dict()` / `load_preset_file()` / `on_load_preset()`) in `RedpyTriggerView` (`Display & Actions`) to import REDPy `.json` presets directly into all live GUI controls while keeping core pSysmon's clean fresh-defaults startup.
   - Updates only `TRIGGER_PRESET_KEYS` present in the file (preserving omitted keys and display-only toggles), validates & clamps types/limits safely, rejects unrelated JSON files cleanly, auto-syncs `apply_redpy_bandpass` (`True` if `fmin`/`fmax`/`samprate` are present, `False` otherwise), remembers last preset directory/filename during the session, flushes pending `FloatSpin` edits before recompute/save, rounds float stepping noise (`round(val, 6)`) on preset export, and immediately redraws when active.
+- **Chronological Intra-Family & Orphan SQL `EventCatalog` Ordering (`redpy_utils.py`)**:
+  - Sorted `export_to_psysmon_event_catalog()` events strictly chronologically within each family block (`fam 0 .. fam N-1`, tie-broken deterministically by `rtable_id`) and within the optional trailing orphan block (tie-broken by `otable_id`), matching `publish_redpy_results()` and ensuring contiguous, chronological `db_id` blocks in `TraceDisplay`'s `show events` list.
 - **Documentation & Expanded Verification**:
-  - Updated `REDPy_psysmon_guide.md` and `HANDOFF.md` with all 9 duration parameters, `winlen_sec` (`10.0 s`), `samprate = 0.0` (native auto-detection), `Load Trigger Preset (.json)`, `TraceDisplay` visual legend, and Layer 1 vs. Layer 2 tuning guidance.
-  - Expanded automated integration test suite in `tests/test_integration.py` to 25 tests (`test_22_stalta_min_max_trigger_length`, `test_23_envelope_duration_filter_and_preset_roundtrip`, `test_24_winlen_sec_fast_fft_and_auto_samprate`, `test_25_tracedisplay_preset_import`).
+  - Updated `REDPy_psysmon_guide.md` and `HANDOFF.md` with all 9 duration parameters, `winlen_sec` (`10.0 s`), `samprate = 0.0` (native auto-detection), `Load Trigger Preset (.json)`, `TraceDisplay` visual legend, Option B SQL catalog ordering, and Layer 1 vs. Layer 2 tuning guidance.
+  - Expanded automated integration test suite in `tests/test_integration.py` to 26 tests (`test_22_stalta_min_max_trigger_length`, `test_23_envelope_duration_filter_and_preset_roundtrip`, `test_24_winlen_sec_fast_fft_and_auto_samprate`, `test_25_tracedisplay_preset_import`, `test_26_sql_event_catalog_intra_family_chronological_order`).
 
 ---
 
